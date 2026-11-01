@@ -1,4 +1,4 @@
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Any
 from pydantic import BaseModel, Field
 
 
@@ -6,6 +6,7 @@ class Turn(BaseModel):
     role: str = Field(..., description="'interviewer' or 'candidate'")
     content: str = Field(..., description="Text content of the turn")
     timestamp: str = Field(..., description="ISO timestamp string")
+    audio_url: Optional[str] = Field(default=None, description="Cloud Storage URL for candidate audio recording")
 
 
 class RubricEvidenceItem(BaseModel):
@@ -47,6 +48,7 @@ class CandidateMessageResponse(BaseModel):
     is_followup: bool = False
     verdict: Optional[VerdictResult] = None
     transcript: Optional[str] = None
+    audio_url: Optional[str] = None
 
 
 class SessionStatusResponse(BaseModel):
@@ -112,3 +114,23 @@ class JoinInterviewResponse(BaseModel):
     candidate_name: str
     candidate_email: str
 
+
+# ==============================================================================
+# Visual Safety & Proctoring Telemetry Schemas
+# ==============================================================================
+
+class TelemetryEventItem(BaseModel):
+    event_type: str = Field(..., description="NO_FACE_IN_FRAME, MULTIPLE_FACES_DETECTED, OFF_SCREEN_GAZE, HEAD_DOWN")
+    severity: str = Field(default="low", description="low, medium, critical")
+    duration_seconds: float = Field(default=0.0, ge=0.0, description="Duration anomaly was observed")
+    timestamp: Optional[str] = Field(default=None, description="ISO timestamp string")
+    metadata: Optional[Dict[str, Any]] = Field(default=None, description="Gaze ratios, yaw, pitch, face count")
+
+
+class TelemetryBatchRequest(BaseModel):
+    events: List[TelemetryEventItem] = Field(..., min_length=1)
+
+
+class TelemetryBatchResponse(BaseModel):
+    status: str = "ok"
+    events_recorded: int

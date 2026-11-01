@@ -24,6 +24,13 @@ class RefreshTokenRequest(BaseModel):
     refresh_token: str = Field(..., description="Valid refresh token")
 
 
+class FirebaseAuthRequest(BaseModel):
+    """Schema for authenticating via Firebase Google OAuth ID Token."""
+    id_token: str = Field(..., description="Firebase Google ID token issued to client")
+    company_name: Optional[str] = Field(default=None, description="Optional organization name for new registrations")
+    role: Optional[str] = Field(default="recruiter", description="Default role ('recruiter' or 'admin') if account is new")
+
+
 class UserResponse(BaseModel):
     """Public user response schema."""
     id: uuid.UUID

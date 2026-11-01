@@ -1,10 +1,24 @@
 "use client";
 
-import React, { useState, useEffect, Suspense } from "react";
+import React, { useState, useEffect, useSyncExternalStore, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useAuth } from "@/context/AuthContext";
 import { SignInPage, GlassInputWrapper } from "@/components/ui/sign-in";
+import { signInWithGooglePopup } from "@/lib/firebase";
 import { ArrowLeft, User, Building2, ShieldCheck } from "lucide-react";
+
+function subscribeRememberedEmail(callback: () => void) {
+  window.addEventListener("storage", callback);
+  return () => window.removeEventListener("storage", callback);
+}
+
+function getRememberedEmailClient() {
+  return localStorage.getItem("remembered_admin_email") || "";
+}
+
+function getRememberedEmailServer() {
+  return "";
+}
 
 function LoginFormContent() {
   const searchParams = useSearchParams();
@@ -12,31 +26,19 @@ function LoginFormContent() {
   const [tab, setTab] = useState<"login" | "register">(
     requestedTab === "register" || requestedTab === "signup" ? "register" : "login"
   );
+  const [prevRequestedTab, setPrevRequestedTab] = useState(requestedTab);
+  if (requestedTab !== prevRequestedTab) {
+    setPrevRequestedTab(requestedTab);
+    setTab(requestedTab === "register" || requestedTab === "signup" ? "register" : "login");
+  }
+
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [rememberedEmail, setRememberedEmail] = useState("");
+  const rememberedEmail = useSyncExternalStore(subscribeRememberedEmail, getRememberedEmailClient, getRememberedEmailServer);
 
-  const { login, register, isAuthenticated } = useAuth();
+  const { login, loginWithFirebase, register, isAuthenticated } = useAuth();
   const router = useRouter();
   const redirectTarget = searchParams.get("redirect") || "/admin/setup";
-
-  // Sync tab state if URL search query changes
-  useEffect(() => {
-    const requested = searchParams.get("tab") || searchParams.get("mode");
-    if (requested === "register" || requested === "signup") {
-      setTab("register");
-    } else if (requested === "login") {
-      setTab("login");
-    }
-  }, [searchParams]);
-
-  // Pre-load remembered email
-  useEffect(() => {
-    if (typeof window !== "undefined") {
-      const remembered = localStorage.getItem("remembered_admin_email");
-      if (remembered) setRememberedEmail(remembered);
-    }
-  }, []);
 
   // Auto-redirect if already authenticated
   useEffect(() => {
@@ -69,9 +71,28 @@ function LoginFormContent() {
         const role = (formData.get("role") as string) || "recruiter";
         await register(email, password, fullName, companyName, role);
       }
-      router.push(redirectTarget);
+      window.location.replace(redirectTarget);
     } catch (err: any) {
       setError(err.message || "Authentication failed. Please check your credentials.");
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    setError(null);
+    setIsSubmitting(true);
+    try {
+      const { idToken } = await signInWithGooglePopup();
+      await loginWithFirebase(idToken);
+      window.location.replace(redirectTarget);
+    } catch (err: any) {
+      if (err.code === "auth/popup-closed-by-user") {
+        return;
+      }
+      setError(
+        err.message || "Google sign-in failed. Please verify your Firebase project settings."
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -87,7 +108,7 @@ function LoginFormContent() {
       <div className="absolute top-6 left-6 z-30">
         <button
           onClick={() => router.push("/")}
-          className="group flex items-center gap-2 px-4 py-2 rounded-full border border-white/10 bg-black/40 backdrop-blur-md text-xs font-medium text-white/70 hover:text-white hover:border-white/20 transition-all duration-300 shadow-sm"
+          className="group flex items-center gap-2 px-4 py-2 rounded-full border border-white/10 bg-black/40 backdrop-blur-md text-xs font-medium text-white/70 hover:text-white hover:border-white/20 transition-all duration-300 shadow-sm cursor-pointer"
         >
           <ArrowLeft className="w-3.5 h-3.5 transition-transform group-hover:-translate-x-0.5" />
           <span>Back to Home</span>
@@ -119,6 +140,7 @@ function LoginFormContent() {
         }
         heroImageSrc="https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?q=80&w=1400&auto=format&fit=crop"
         onSignIn={handleSignInSubmit}
+        onGoogleSignIn={handleGoogleSignIn}
         onResetPassword={handleResetPassword}
         onCreateAccount={() => {
           setError(null);

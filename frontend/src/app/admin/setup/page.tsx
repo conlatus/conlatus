@@ -330,7 +330,7 @@ Best of luck!
 
               {generatedQuestions.length === 0 ? (
                 <div className="text-center py-10 border border-dashed border-white/10 rounded-xl text-white/40 text-sm">
-                  Click 'Synthesize Questions' to let the AI generate a tailored curriculum based on the topics and JD.
+                  Click &apos;Synthesize Questions&apos; to let the AI generate a tailored curriculum based on the topics and JD.
                 </div>
               ) : (
                 <div className="flex flex-col gap-4">

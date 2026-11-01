@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { X, CheckCircle, Warning, Quotes, ArrowSquareOut, FloppyDisk } from "@phosphor-icons/react";
+import { X, CheckCircle, Warning, Quotes, ArrowSquareOut, FloppyDisk, ShieldCheck, Eye } from "@phosphor-icons/react";
 import SpecularContainer from "@/components/SpecularContainer";
 import SpecularButton from "@/components/SpecularButton";
 import RadarChart from "./RadarChart";
@@ -27,14 +27,14 @@ export default function ReportModal({
   const [isSavingDecision, setIsSavingDecision] = useState<boolean>(false);
   const [saveSuccess, setSaveSuccess] = useState<boolean>(false);
 
-  // Sync state when candidate changes
-  React.useEffect(() => {
-    if (candidate) {
-      setDecision(candidate.human_decision || "next_round");
-      setNotes(candidate.human_notes || "");
-      setSaveSuccess(false);
-    }
-  }, [candidate]);
+  // Sync state when candidate changes without effect cascading renders
+  const [prevCandidateId, setPrevCandidateId] = useState(candidate?.id);
+  if (candidate && candidate.id !== prevCandidateId) {
+    setPrevCandidateId(candidate.id);
+    setDecision(candidate.human_decision || "next_round");
+    setNotes(candidate.human_notes || "");
+    setSaveSuccess(false);
+  }
 
   if (!isOpen || !candidate) return null;
 
@@ -168,6 +168,68 @@ export default function ReportModal({
                     {candidate.summary || "No executive summary generated yet."}
                   </p>
                 </div>
+
+                {/* Visual Proctoring & Safety Analysis */}
+                {candidate.synthesis_details?.integrity_telemetry && (
+                  <div className="p-4 rounded-2xl bg-white/[0.03] border border-white/10 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-violet-400 flex items-center gap-1.5">
+                        <ShieldCheck size={16} />
+                        Visual Proctoring & Gaze Integrity
+                      </h3>
+                      <span
+                        className={`text-xs px-2.5 py-0.5 rounded-full font-medium ${
+                          (candidate.synthesis_details.integrity_telemetry.integrity_score ?? 100) >= 85
+                            ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
+                            : (candidate.synthesis_details.integrity_telemetry.integrity_score ?? 100) >= 65
+                            ? "bg-amber-500/20 text-amber-300 border border-amber-500/30"
+                            : "bg-rose-500/20 text-rose-300 border border-rose-500/30"
+                        }`}
+                      >
+                        {candidate.synthesis_details.integrity_telemetry.integrity_score ?? 100}% Integrity Score
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-3 text-center">
+                      <div className="p-2.5 rounded-xl bg-black/40 border border-white/5">
+                        <span className="text-[10px] text-white/50 block">Face Verified</span>
+                        <span className="text-xs font-medium text-white/90">
+                          {candidate.synthesis_details.integrity_telemetry.critical_events === 0
+                            ? "Single Face (Pass)"
+                            : `${candidate.synthesis_details.integrity_telemetry.critical_events} Multi-Face Flag(s)`}
+                        </span>
+                      </div>
+                      <div className="p-2.5 rounded-xl bg-black/40 border border-white/5">
+                        <span className="text-[10px] text-white/50 block">Head/Gaze Glances</span>
+                        <span className="text-xs font-medium text-white/90">
+                          {candidate.synthesis_details.integrity_telemetry.medium_events +
+                            candidate.synthesis_details.integrity_telemetry.low_events}{" "}
+                          glance(s)
+                        </span>
+                      </div>
+                      <div className="p-2.5 rounded-xl bg-black/40 border border-white/5">
+                        <span className="text-[10px] text-white/50 block">Exam Environment</span>
+                        <span className="text-xs font-medium text-emerald-400">
+                          SEB Locked
+                        </span>
+                      </div>
+                    </div>
+
+                    {candidate.synthesis_details.flags && candidate.synthesis_details.flags.length > 0 && (
+                      <div className="p-2.5 rounded-xl bg-rose-950/20 border border-rose-500/20 text-xs text-rose-300 space-y-1">
+                        <span className="font-semibold block text-[11px] uppercase tracking-wide">
+                          Proctoring Flags Observed:
+                        </span>
+                        {candidate.synthesis_details.flags.map((flag: string, idx: number) => (
+                          <div key={idx} className="flex items-center gap-1.5 text-xs text-rose-200">
+                            <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
+                            <span>{flag}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Key Strengths with Quotes */}
                 <div className="space-y-3">

@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     from models.user import User
     from models.transcript import Transcript
     from models.report import Report
+    from models.telemetry import InterviewTelemetry
 
 
 class Interview(Base, UUIDMixin, TimestampMixin):
@@ -55,6 +56,13 @@ class Interview(Base, UUIDMixin, TimestampMixin):
         back_populates="interview",
         uselist=False,
         cascade="all, delete-orphan",
+        lazy="selectin",
+    )
+    telemetry_events: Mapped[List["InterviewTelemetry"]] = relationship(
+        "InterviewTelemetry",
+        back_populates="interview",
+        cascade="all, delete-orphan",
+        order_by="InterviewTelemetry.timestamp",
         lazy="selectin",
     )
 

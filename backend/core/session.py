@@ -31,9 +31,9 @@ class SessionState(BaseModel):
     interview_config: Optional[InterviewConfig] = None
 
 
-    def add_turn(self, role: str, content: str) -> Turn:
+    def add_turn(self, role: str, content: str, audio_url: Optional[str] = None) -> Turn:
         now_str = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        turn = Turn(role=role, content=content, timestamp=now_str)
+        turn = Turn(role=role, content=content, timestamp=now_str, audio_url=audio_url)
         self.conversation_history.append(turn)
         self.total_turns += 1
         return turn

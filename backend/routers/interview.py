@@ -2,6 +2,7 @@ import logging
 import os
 import sys
 import uuid
+from datetime import datetime, timezone
 from typing import Dict, Optional
 from fastapi import APIRouter, File, HTTPException, UploadFile, status, Depends, Request, Response, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +17,14 @@ if _backend_dir not in sys.path:
 logger = logging.getLogger(__name__)
 
 try:
+    from core.firebase import upload_file_to_storage
+except ImportError:
+    try:
+        from backend.core.firebase import upload_file_to_storage
+    except ImportError:
+        upload_file_to_storage = None
+
+try:
     from routers.auth import limiter
     from api.deps import verify_interview_token, get_db
     from core.security import create_interview_token
@@ -27,6 +36,7 @@ try:
     from models.interview import Interview
     from models.role import Role
     from models.company import Company
+    from models.telemetry import InterviewTelemetry
     from models.schemas import (
         CandidateMessageRequest,
         CandidateMessageResponse,
@@ -39,6 +49,8 @@ try:
         InterviewDetailsResponse,
         JoinInterviewRequest,
         JoinInterviewResponse,
+        TelemetryBatchRequest,
+        TelemetryBatchResponse,
     )
     import rubric_config
 except ImportError:
@@ -53,6 +65,7 @@ except ImportError:
     from backend.models.interview import Interview
     from backend.models.role import Role
     from backend.models.company import Company
+    from backend.models.telemetry import InterviewTelemetry
     from backend.models.schemas import (
         CandidateMessageRequest,
         CandidateMessageResponse,
@@ -65,6 +78,8 @@ except ImportError:
         InterviewDetailsResponse,
         JoinInterviewRequest,
         JoinInterviewResponse,
+        TelemetryBatchRequest,
+        TelemetryBatchResponse,
     )
     import backend.rubric_config as rubric_config
 
@@ -256,6 +271,22 @@ def start_interview(
 
     session.add_turn(role="interviewer", content=first_question)
 
+    # Synchronize interview session initialization to Firestore database
+    try:
+        from services.firestore_service import firestore_service
+        firestore_service.sync_session_bg(
+            session_id=session.session_id,
+            role_title=role_title,
+            company_name=company_name or "Conlatus",
+            candidate_id=candidate_id,
+            candidate_email=token_payload.get("email"),
+            candidate_name=token_payload.get("name"),
+            initial_question=first_question,
+            config=config.dict() if config else None,
+        )
+    except Exception as fs_err:
+        logger.debug(f"Firestore session sync notice: {fs_err}")
+
     return StartInterviewResponse(
         session_id=session.session_id,
         status=session.status,
@@ -267,7 +298,10 @@ def start_interview(
 
 
 def _process_candidate_turn(
-    session_id: str, candidate_text: str, transcript: Optional[str] = None
+    session_id: str,
+    candidate_text: str,
+    transcript: Optional[str] = None,
+    audio_url: Optional[str] = None,
 ) -> CandidateMessageResponse:
     """Core interview turn handler shared by typed text and transcribed audio messages."""
     session = session_store.get_session(session_id)
@@ -285,10 +319,11 @@ def _process_candidate_turn(
             is_followup=False,
             verdict=session.verdict,
             transcript=transcript or candidate_text,
+            audio_url=audio_url,
         )
 
     # 1. Record candidate response turn
-    session.add_turn(role="candidate", content=candidate_text)
+    session.add_turn(role="candidate", content=candidate_text, audio_url=audio_url)
 
     # 2. Delegate to dialogue manager
     try:
@@ -317,6 +352,25 @@ def _process_candidate_turn(
         session.verdict = verdict_res
         next_question_text = None
 
+    # Synchronize conversation turn and status to Firestore database
+    try:
+        from services.firestore_service import firestore_service
+        candidate_turn = {
+            "role": "candidate",
+            "content": candidate_text,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "audio_url": audio_url,
+        }
+        firestore_service.append_turn_bg(
+            session_id=session_id,
+            turn_data=candidate_turn,
+            next_question=next_question_text,
+            status=session.status,
+            verdict=verdict_res.dict() if verdict_res else None,
+        )
+    except Exception as fs_turn_err:
+        logger.debug(f"Firestore turn sync notice: {fs_turn_err}")
+
     return CandidateMessageResponse(
         session_id=session.session_id,
         status=session.status,
@@ -324,6 +378,7 @@ def _process_candidate_turn(
         is_followup=is_followup,
         verdict=verdict_res,
         transcript=transcript,
+        audio_url=audio_url,
     )
 
 
@@ -388,8 +443,24 @@ async def submit_candidate_audio_message(request: Request, session_id: str, bg_t
             detail="Could not detect clear speech in the recording. Please speak clearly and try again.",
         )
 
+    # Attempt to persist candidate audio recording to Firebase Cloud Storage
+    audio_url = None
+    if upload_file_to_storage:
+        try:
+            dest_blob = f"interviews/{session_id}/audio/{uuid.uuid4().hex}_{filename}"
+            audio_url = upload_file_to_storage(
+                file_bytes=audio_bytes,
+                destination_blob_path=dest_blob,
+                content_type=file.content_type or "audio/webm",
+            )
+        except Exception as e:
+            logger.warning(f"Firebase Storage upload failed: {e}")
+
     response = _process_candidate_turn(
-        session_id, candidate_text=transcript.strip(), transcript=transcript.strip()
+        session_id,
+        candidate_text=transcript.strip(),
+        transcript=transcript.strip(),
+        audio_url=audio_url,
     )
     if response.status in ("completed", "length_limited"):
         try:
@@ -425,4 +496,74 @@ def get_session_status(session_id: str, token_payload: dict = Depends(verify_int
         conversation_history=session.conversation_history,
         rubric_evidence=session.rubric_evidence,
         verdict=session.verdict,
+    )
+
+
+@router.post("/{session_id}/telemetry", response_model=TelemetryBatchResponse)
+@limiter.limit("60/minute")
+async def record_interview_telemetry(
+    request: Request,
+    session_id: str,
+    req_data: TelemetryBatchRequest,
+    db: AsyncSession = Depends(get_db),
+    token_payload: dict = Depends(verify_interview_token),
+):
+    """
+    Ingests batch visual proctoring events (face absence, multi-face, off-screen gaze).
+    Records into database linked to the interview session.
+    """
+    try:
+        interview_uuid = uuid.UUID(session_id)
+    except ValueError:
+        interview_uuid = None
+
+    events_to_add = []
+    for item in req_data.events:
+        ts = None
+        if item.timestamp:
+            try:
+                ts = datetime.fromisoformat(item.timestamp.replace("Z", "+00:00"))
+            except Exception:
+                ts = datetime.now(timezone.utc)
+        else:
+            ts = datetime.now(timezone.utc)
+
+        if interview_uuid:
+            event_obj = InterviewTelemetry(
+                interview_id=interview_uuid,
+                event_type=item.event_type,
+                severity=item.severity,
+                duration_seconds=item.duration_seconds,
+                timestamp=ts,
+                metadata_json=item.metadata or {},
+            )
+            events_to_add.append(event_obj)
+
+    if events_to_add:
+        db.add_all(events_to_add)
+        await db.commit()
+
+    # Synchronize telemetry events to Firestore database
+    try:
+        from services.firestore_service import firestore_service
+        raw_events = [
+            {
+                "event_type": item.event_type,
+                "severity": item.severity,
+                "duration_seconds": item.duration_seconds,
+                "timestamp": item.timestamp,
+                "metadata": item.metadata,
+            }
+            for item in req_data.events
+        ]
+        firestore_service.record_telemetry_bg(
+            session_id=session_id,
+            events=raw_events,
+        )
+    except Exception as fs_tel_err:
+        logger.debug(f"Firestore telemetry sync notice: {fs_tel_err}")
+
+    return TelemetryBatchResponse(
+        status="ok",
+        events_recorded=len(events_to_add) or len(req_data.events),
     )

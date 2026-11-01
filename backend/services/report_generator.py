@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from models.interview import Interview
 from models.report import Report
+from models.telemetry import InterviewTelemetry
 from core.session import session_store
 from services.resilient_client import ResilientLLMClient, NonRetryableLLMError
 
@@ -117,11 +118,44 @@ Full Transcript:
                 "recommendation": "Leaning No"
             }
 
+        # Fetch visual proctoring telemetry
+        res_telemetry = await db_session.execute(
+            select(InterviewTelemetry).where(InterviewTelemetry.interview_id == interview_id)
+        )
+        telemetry_events = res_telemetry.scalars().all()
+
+        critical_count = sum(1 for e in telemetry_events if e.severity == "critical")
+        medium_count = sum(1 for e in telemetry_events if e.severity == "medium")
+        low_count = sum(1 for e in telemetry_events if e.severity == "low")
+        integrity_score = max(0.0, min(100.0, 100.0 - (critical_count * 15.0 + medium_count * 4.0 + low_count * 1.0)))
+
+        flags = []
+        if critical_count > 0:
+            flags.append(f"Multiple individuals detected in frame ({critical_count} time(s))")
+        if medium_count > 2:
+            flags.append(f"Frequent head-down / note-reading glances detected ({medium_count} occurrence(s))")
+
         synthesis_details = {
             "strengths": parsed.get("strengths", []),
             "growth_areas": parsed.get("growth_areas", []),
             "communication": parsed.get("communication", ""),
-            "flags": []
+            "flags": flags,
+            "integrity_telemetry": {
+                "integrity_score": round(integrity_score, 1),
+                "total_events": len(telemetry_events),
+                "critical_events": critical_count,
+                "medium_events": medium_count,
+                "low_events": low_count,
+                "events_summary": [
+                    {
+                        "event_type": e.event_type,
+                        "severity": e.severity,
+                        "duration_seconds": e.duration_seconds,
+                        "timestamp": e.timestamp.isoformat() if e.timestamp else None,
+                    }
+                    for e in telemetry_events[:25]
+                ],
+            },
         }
 
         recommendation = str(parsed.get("recommendation", "Leaning No"))
@@ -145,6 +179,25 @@ Full Transcript:
         await db_session.refresh(new_report)
         
         logger.info(f"Successfully generated and saved report for {interview_id}")
+
+        # Synchronize synthesized report to Firestore database
+        try:
+            from services.firestore_service import firestore_service
+            firestore_service.save_report_bg(
+                interview_id=str(interview_id),
+                report_data={
+                    "overall_score": overall_score,
+                    "recommendation": recommendation,
+                    "summary": summary,
+                    "rubric_breakdown": rubric_breakdown,
+                    "synthesis_details": synthesis_details,
+                    "human_decision": None,
+                    "human_notes": None,
+                }
+            )
+        except Exception as fs_rep_err:
+            logger.debug(f"Firestore report sync notice: {fs_rep_err}")
+
         return new_report
 
     async def generate_report_background(self, interview_id: uuid.UUID):

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 /**
  * Text that writes itself, then inks in. No dependencies.
@@ -133,7 +133,21 @@ export function HandwritingText({
   const current = cycle ? words![index % words!.length] : text ?? "";
 
   const [font, setFont] = useState<any>(null);
-  const [geom, setGeom] = useState<Geometry | null>(null);
+  const geom = useMemo<Geometry | null>(() => {
+    if (!font || !current) return null;
+    const path = font.getPath(current, 0, EM, EM);
+    const box = path.getBoundingBox();
+    const pad = EM * 0.12;
+    const full = path.toPathData(2);
+    return {
+      full,
+      contours: full.split(/(?=M)/).filter((d: string) => d.trim().length > 1),
+      x: box.x1 - pad,
+      y: box.y1 - pad,
+      w: box.x2 - box.x1 + pad * 2,
+      h: box.y2 - box.y1 + pad * 2,
+    };
+  }, [font, current]);
   const [drawn, setDrawn] = useState(false);
   const [lengths, setLengths] = useState<number[]>([]);
   const pathRefs = useRef<(SVGPathElement | null)[]>([]);
@@ -158,24 +172,6 @@ export function HandwritingText({
     };
   }, [fontUrl]);
 
-  useEffect(() => {
-    if (!font || !current) return;
-    const path = font.getPath(current, 0, EM, EM);
-    const box = path.getBoundingBox();
-    const pad = EM * 0.12; // room for the stroke and any descenders
-    const full = path.toPathData(2);
-    setGeom({
-      full,
-      // Split on the moveto that opens each contour, keeping the M with its segment.
-      contours: full.split(/(?=M)/).filter((d: string) => d.trim().length > 1),
-      x: box.x1 - pad,
-      y: box.y1 - pad,
-      w: box.x2 - box.x1 + pad * 2,
-      h: box.y2 - box.y1 + pad * 2,
-    });
-    setDrawn(false);
-    setLengths([]);
-  }, [font, current]);
 
   useEffect(() => {
     if (!geom) return undefined;

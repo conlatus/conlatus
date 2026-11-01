@@ -228,10 +228,11 @@ export const SignInPage: React.FC<SignInPageProps> = ({
                 <button
                   type="button"
                   onClick={onGoogleSignIn}
-                  className="animate-element animate-delay-800 w-full flex items-center justify-center gap-3 border border-white/10 rounded-2xl py-3.5 hover:bg-white/[0.06] transition-all duration-300 text-sm font-medium text-white cursor-pointer bg-white/[0.02]"
+                  disabled={isLoading}
+                  className="animate-element animate-delay-800 w-full flex items-center justify-center gap-3 border border-white/10 rounded-2xl py-3.5 hover:bg-white/[0.06] transition-all duration-300 text-sm font-medium text-white cursor-pointer bg-white/[0.02] disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   <GoogleIcon />
-                  Continue with Google
+                  {isLoading ? "Signing in..." : "Continue with Google"}
                 </button>
               </>
             )}
