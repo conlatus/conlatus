@@ -400,7 +400,7 @@ export default function AdminSettingsPage() {
                   className="w-full accent-violet-500 cursor-pointer"
                 />
                 <p className="text-[11px] text-white/40">
-                  Minimum composite score required to trigger an automatic "Hire" recommendation.
+                  Minimum composite score required to trigger an automatic &quot;Hire&quot; recommendation.
                 </p>
               </div>
             </div>

@@ -50,6 +50,19 @@ export interface CandidateDetailResponse {
     growth_areas?: string[];
     communication?: string;
     flags?: string[];
+    integrity_telemetry?: {
+      integrity_score?: number;
+      total_events?: number;
+      critical_events?: number;
+      medium_events?: number;
+      low_events?: number;
+      events_summary?: Array<{
+        event_type: string;
+        severity: string;
+        duration_seconds: number;
+        timestamp?: string | null;
+      }>;
+    };
   } | null;
   human_decision: string | null;
   human_notes: string | null;

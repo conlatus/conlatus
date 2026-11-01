@@ -6,6 +6,7 @@ from models.question import Question
 from models.interview import Interview
 from models.transcript import Transcript
 from models.report import Report
+from models.telemetry import InterviewTelemetry
 
 __all__ = [
     "Base",
@@ -18,4 +19,5 @@ __all__ = [
     "Interview",
     "Transcript",
     "Report",
+    "InterviewTelemetry",
 ]

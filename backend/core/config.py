@@ -11,14 +11,15 @@ class Settings(BaseSettings):
     """
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(".env", "backend/.env", "../.env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
 
     # Database Configuration
+    _db_default = "sqlite+aiosqlite:///" + os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'conlatus.db').replace('\\', '/')
     DATABASE_URL: str = Field(
-        default=f"sqlite+aiosqlite:///{os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'conlatus.db').replace('\\', '/')}",
+        default=_db_default,
         description="Database connection URL. Defaults to backend/conlatus.db",
     )
     DB_POOL_SIZE: int = Field(default=10, description="PostgreSQL connection pool size")
@@ -48,6 +49,24 @@ class Settings(BaseSettings):
     ALLOWED_ORIGINS: list[str] = Field(
         default=["http://localhost:3000", "http://127.0.0.1:3000", "http://localhost:8000"],
         description="Allowed CORS origins",
+    )
+
+    # Firebase Admin & Cloud Storage Configuration
+    FIREBASE_SERVICE_ACCOUNT_PATH: Optional[str] = Field(
+        default=None,
+        description="Path to Firebase Service Account JSON credentials file",
+    )
+    FIREBASE_SERVICE_ACCOUNT_JSON: Optional[str] = Field(
+        default=None,
+        description="Raw JSON string containing Firebase Service Account credentials",
+    )
+    FIREBASE_STORAGE_BUCKET: Optional[str] = Field(
+        default=None,
+        description="Firebase Cloud Storage bucket name (e.g., your-project-id.appspot.com or your-project-id.firebasestorage.app)",
+    )
+    FIREBASE_PROJECT_ID: Optional[str] = Field(
+        default=None,
+        description="Firebase Project ID",
     )
 
 

@@ -14,7 +14,10 @@ if _current_dir not in sys.path:
     sys.path.insert(0, _current_dir)
 
 # Load environment variables from .env if present
-load_dotenv(os.path.join(_current_dir, ".env"))
+# Load environment variables from backend/.env or root .env
+_root_dir = os.path.dirname(_current_dir)
+load_dotenv(os.path.join(_root_dir, ".env"))
+load_dotenv(os.path.join(_current_dir, ".env"), override=True)
 
 from core.config import settings
 import rubric_config
@@ -37,6 +40,15 @@ async def lifespan(app: FastAPI):
 
     # 1. Startup rubric config load validation
     rubric_config.validate_rubric_config()
+
+    # 1.5. Initialize Cloud Firestore database integration
+    try:
+        from core.firebase import get_firestore_client
+        db_client = get_firestore_client()
+        if db_client:
+            print(f"[Conlatus Backend] Cloud Firestore database active for project: {db_client.project}")
+    except Exception as fs_init_err:
+        print(f"[Conlatus Backend] Firestore startup note: {fs_init_err}")
 
     # 2. Loud startup validation for GROQ_API_KEY unless running in test mode
     is_testing = os.environ.get("TESTING", "").lower() == "true"
@@ -67,6 +79,7 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.ALLOWED_ORIGINS,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:[0-9]+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

@@ -172,7 +172,8 @@ export const ElasticMesh = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   const propsRef = useRef<Record<string, any>>({});
-  propsRef.current = {
+  useEffect(() => {
+    propsRef.current = {
     color1,
     color2,
     highlight,
@@ -190,7 +191,8 @@ export const ElasticMesh = ({
     shading,
     interaction,
     enabled
-  };
+    };
+  });
 
   useEffect(() => {
     const container = containerRef.current as HTMLDivElement;

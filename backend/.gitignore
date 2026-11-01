@@ -1,7 +1,27 @@
-# Environment configuration
+# Environment configuration & Local Secrets
 .env
+.env.*
 .env.local
 .env.*.local
+!.env.example
+*.pem
+*.key
+*firebase*.json
+*service-account*.json
+*service_account*.json
+*serviceAccountKey*.json
+*credentials*.json
+*adminsdk*.json
+secrets.json
+
+# Local Databases
+*.sqlite
+*.sqlite3
+*.db
+*.db-*
+*.db-journal
+*.db-wal
+*.db-shm
 
 # Python bytecode and caches
 __pycache__/

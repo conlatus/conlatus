@@ -68,14 +68,14 @@ function CandidatePortalContent({ propCode }: { propCode?: string }) {
   // Auto-verify when code is provided or typed
   useEffect(() => {
     if (!code || code.trim().length < 3) {
-      setDetails(null);
-      setCodeError(null);
+
+
       return;
     }
 
     const timer = setTimeout(async () => {
       setIsVerifyingCode(true);
-      setCodeError(null);
+
       try {
         const res = await fetch(`${API_BASE_URL}/interview/details/${encodeURIComponent(code.trim())}`);
         if (!res.ok) {
@@ -85,7 +85,7 @@ function CandidatePortalContent({ propCode }: { propCode?: string }) {
         const data = await res.json();
         setDetails(data);
       } catch (err: any) {
-        setDetails(null);
+  
         setCodeError(err.message || "Invalid interview code");
       } finally {
         setIsVerifyingCode(false);

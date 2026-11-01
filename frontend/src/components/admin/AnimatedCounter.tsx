@@ -27,8 +27,8 @@ export default function AnimatedCounter({
     const endVal = value;
 
     if (endVal === 0) {
-      setDisplayValue(0);
-      return;
+      const id = window.requestAnimationFrame(() => setDisplayValue(0));
+      return () => window.cancelAnimationFrame(id);
     }
 
     const step = (timestamp: number) => {

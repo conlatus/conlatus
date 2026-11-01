@@ -19,6 +19,11 @@ interface AuthContextType {
   isLoading: boolean;
   isAuthenticated: boolean;
   login: (email: string, password: string) => Promise<void>;
+  loginWithFirebase: (
+    idToken: string,
+    companyName?: string,
+    role?: string
+  ) => Promise<void>;
   register: (
     email: string,
     password: string,
@@ -60,11 +65,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
 
         setAccessToken(storedToken);
-        const res = await fetch(`${API_BASE_URL}/api/v1/auth/me`, {
-          headers: {
-            Authorization: `Bearer ${storedToken}`,
-          },
-        });
+        let res: Response;
+        try {
+          res = await fetch(`${API_BASE_URL}/api/v1/auth/me`, {
+            credentials: "include",
+            headers: {
+              Authorization: `Bearer ${storedToken}`,
+            },
+          });
+        } catch {
+          console.warn(
+            `[Auth] Backend at ${API_BASE_URL} is unreachable. Ensure the FastAPI backend server is running on port 8000.`
+          );
+          setIsLoading(false);
+          return;
+        }
 
         if (res.ok) {
           const userData = await res.json();
@@ -77,7 +92,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setUser(null);
         }
       } catch (err) {
-        console.error("Failed to load user profile:", err);
+        console.warn("[Auth] Failed to parse user profile:", err);
       } finally {
         setIsLoading(false);
       }
@@ -89,15 +104,73 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const login = async (email: string, password: string) => {
     setIsLoading(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/auth/login`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password }),
-      });
+      let res: Response;
+      try {
+        res = await fetch(`${API_BASE_URL}/api/v1/auth/login`, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email, password }),
+        });
+      } catch {
+        throw new Error(
+          `Cannot connect to backend at ${API_BASE_URL}. Please ensure the FastAPI backend server is running.`
+        );
+      }
 
       if (!res.ok) {
-        const errorData = await res.json();
-        throw new Error(errorData.detail || "Invalid email or password");
+        let detail = "Invalid email or password";
+        try {
+          const errorData = await res.json();
+          detail = errorData.detail || detail;
+        } catch {}
+        throw new Error(detail);
+      }
+
+      const data = await res.json();
+      setAccessToken(data.access_token);
+      setUser(data.user);
+      localStorage.setItem("access_token", data.access_token);
+      localStorage.setItem("admin_token", data.access_token);
+      localStorage.setItem("refresh_token", data.refresh_token);
+      setCookie("auth_token", data.access_token);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const loginWithFirebase = async (
+    idToken: string,
+    companyName?: string,
+    role?: string
+  ) => {
+    setIsLoading(true);
+    try {
+      let res: Response;
+      try {
+        res = await fetch(`${API_BASE_URL}/api/v1/auth/firebase`, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id_token: idToken,
+            company_name: companyName || undefined,
+            role: role || "recruiter",
+          }),
+        });
+      } catch {
+        throw new Error(
+          `Cannot connect to backend at ${API_BASE_URL}. Please ensure the FastAPI backend server is running.`
+        );
+      }
+
+      if (!res.ok) {
+        let detail = "Google authentication failed";
+        try {
+          const errorData = await res.json();
+          detail = errorData.detail || detail;
+        } catch {}
+        throw new Error(detail);
       }
 
       const data = await res.json();
@@ -121,21 +194,33 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   ) => {
     setIsLoading(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/v1/auth/register`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          email,
-          password,
-          full_name,
-          company_name: company_name || undefined,
-          role,
-        }),
-      });
+      let res: Response;
+      try {
+        res = await fetch(`${API_BASE_URL}/api/v1/auth/register`, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email,
+            password,
+            full_name,
+            company_name: company_name || undefined,
+            role,
+          }),
+        });
+      } catch {
+        throw new Error(
+          `Cannot connect to backend at ${API_BASE_URL}. Please ensure the FastAPI backend server is running.`
+        );
+      }
 
       if (!res.ok) {
-        const errorData = await res.json();
-        throw new Error(errorData.detail || "Registration failed");
+        let detail = "Registration failed";
+        try {
+          const errorData = await res.json();
+          detail = errorData.detail || detail;
+        } catch {}
+        throw new Error(detail);
       }
 
       const data = await res.json();
@@ -174,6 +259,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         isLoading,
         isAuthenticated: !!user,
         login,
+        loginWithFirebase,
         register,
         logout,
       }}

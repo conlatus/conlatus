@@ -48,6 +48,12 @@ env/
 .env*.local
 !.env.example
 *.pem
+*firebase*.json
+*service-account*.json
+*service_account*.json
+*serviceAccountKey*.json
+*credentials*.json
+*adminsdk*.json
 *.key
 *.cert
 *.cer

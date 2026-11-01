@@ -154,6 +154,20 @@ async def create_interview(
         )
         db.add(db_interview)
         await db.commit()
+
+        # Synchronize interview invitation and role config to Firestore
+        try:
+            from services.firestore_service import firestore_service
+            firestore_service.sync_session_bg(
+                session_id=str(interview_uuid),
+                role_title=role,
+                company_name=company,
+                candidate_id=f"candidate-{str(interview_uuid)[:8]}",
+                status="created",
+                config=config.dict() if config else None,
+            )
+        except Exception as fs_inv_err:
+            logger.debug(f"Firestore interview invitation sync notice: {fs_inv_err}")
     except Exception as e:
         logger.warning(f"Could not persist interview to DB: {e}")
     

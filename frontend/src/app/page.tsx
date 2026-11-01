@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { motion } from "framer-motion";
@@ -19,20 +19,24 @@ import {
 import { HandwritingText } from "@/components/ui/handwriting-text";
 import { ShaderBackground } from "@/components/ui/waves-background";
 
+function subscribe(callback: () => void) {
+  window.addEventListener("storage", callback);
+  return () => window.removeEventListener("storage", callback);
+}
+
+function getClientSnapshot() {
+  const token = localStorage.getItem("access_token") || localStorage.getItem("admin_token");
+  return Boolean(token && token.trim().length > 10);
+}
+
+function getServerSnapshot() {
+  return false;
+}
+
 export default function LandingPage() {
   const router = useRouter();
   const [quickCode, setQuickCode] = useState("");
-  const [isAdminLoggedIn, setIsAdminLoggedIn] = useState(false);
-
-  useEffect(() => {
-    const token =
-      typeof window !== "undefined"
-        ? localStorage.getItem("access_token") || localStorage.getItem("admin_token")
-        : null;
-    if (token && token.trim().length > 10) {
-      setIsAdminLoggedIn(true);
-    }
-  }, []);
+  const isAdminLoggedIn = useSyncExternalStore(subscribe, getClientSnapshot, getServerSnapshot);
 
   const handleQuickCodeSubmit = (e: React.FormEvent) => {
     e.preventDefault();
