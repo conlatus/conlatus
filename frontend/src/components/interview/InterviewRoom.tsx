@@ -1,7 +1,8 @@
 "use client";
 
-import { motion } from "framer-motion";
+import { motion, AnimatePresence } from "framer-motion";
 import { useState, useRef, useEffect, useCallback } from "react";
+import { Eye, ShieldAlert } from "lucide-react";
 import {
   Microphone,
   MicrophoneSlash,
@@ -15,9 +16,11 @@ import {
   PaperPlaneRight,
   SignOut,
   User,
+  ShieldCheck,
 } from "@phosphor-icons/react";
 import SpecularButton from "../SpecularButton";
 import SpecularContainer from "../SpecularContainer";
+import { useVisualProctoring } from "@/hooks/useVisualProctoring";
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -46,8 +49,50 @@ export default function InterviewRoom({
   const [isVideoOn, setIsVideoOn] = useState(false);
   const [stream, setStream] = useState<MediaStream | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
 
   const [sessionId, setSessionId] = useState<string | null>(null);
+
+  // AI Visual Proctoring & Safety Engine
+  const {
+    status: visualStatus,
+    message: visualMessage,
+    isModelReady: isProctoringReady,
+    warningAlert,
+  } = useVisualProctoring({
+    videoRef,
+    canvasRef,
+    sessionId,
+    token,
+    isEnabled: isVideoOn,
+  });
+
+  // Subtle audio chime on proctoring warnings
+  const lastAlertRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (warningAlert && warningAlert.type !== lastAlertRef.current) {
+      lastAlertRef.current = warningAlert.type;
+      try {
+        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(440, ctx.currentTime);
+          osc.frequency.exponentialRampToValueAtTime(587.33, ctx.currentTime + 0.12);
+          gain.gain.setValueAtTime(0.06, ctx.currentTime);
+          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start();
+          osc.stop(ctx.currentTime + 0.3);
+        }
+      } catch {}
+    } else if (!warningAlert) {
+      lastAlertRef.current = null;
+    }
+  }, [warningAlert]);
   const [roleTitle, setRoleTitle] = useState<string>(initialRoleTitle);
   const [companyName, setCompanyName] = useState<string>(initialCompanyName);
   const [currentQuestion, setCurrentQuestion] = useState<string>("");
@@ -108,6 +153,26 @@ export default function InterviewRoom({
     return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
   };
 
+  const concludeInterviewSession = useCallback(async () => {
+    setIsCompleted(true);
+    setCurrentQuestion("Interview Completed");
+    const conclusionMsg =
+      "Thank you for completing the technical interview! All responses and proctoring telemetry have been securely captured for candidate evaluation.";
+    setTranscript((prev) => [...prev, { role: "interviewer", content: conclusionMsg }]);
+    speakText(conclusionMsg);
+
+    if (sessionId) {
+      try {
+        await fetch(`${API_BASE_URL}/interview/${sessionId}/end`, {
+          method: "POST",
+          headers: getAuthHeaders(),
+        });
+      } catch (err) {
+        console.warn("Could not post end signal to backend:", err);
+      }
+    }
+  }, [sessionId, getAuthHeaders]);
+
   // Start interview session with backend
   useEffect(() => {
     const startInterview = async () => {
@@ -121,6 +186,7 @@ export default function InterviewRoom({
         const res = await fetch(`${API_BASE_URL}/interview/start`, {
           method: "POST",
           headers,
+          referrerPolicy: "unsafe-url",
           body: JSON.stringify({
             interview_id: interviewId,
             candidate_id: candidateEmail || "candidate-web",
@@ -147,6 +213,31 @@ export default function InterviewRoom({
       startInterview();
     }
   }, [interviewId, sessionId, candidateEmail, getAuthHeaders]);
+
+  // Automatically request camera and microphone on room entry
+  useEffect(() => {
+    let active = true;
+    async function enableInitialDevices() {
+      if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) return;
+      try {
+        const initialStream = await navigator.mediaDevices.getUserMedia({
+          video: true,
+          audio: true,
+        });
+        if (active) {
+          setStream(initialStream);
+          setIsVideoOn(true);
+          setIsMicOn(true);
+        }
+      } catch (err) {
+        console.warn("[Media] Camera permission prompt deferred or rejected:", err);
+      }
+    }
+    enableInitialDevices();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const toggleMedia = async (type: "audio" | "video") => {
     try {
@@ -226,6 +317,7 @@ export default function InterviewRoom({
           const res = await fetch(`${API_BASE_URL}/interview/${sessionId}/audio-message`, {
             method: "POST",
             headers,
+            referrerPolicy: "unsafe-url",
             body: formData,
           });
 
@@ -257,12 +349,7 @@ export default function InterviewRoom({
             setCurrentQuestion(data.next_question);
             speakText(data.next_question);
           } else if (data.status === "completed" || data.status === "length_limited") {
-            setIsCompleted(true);
-            const conclusionMsg =
-              "Thank you for taking the time to interview with us! We have recorded all your responses and completed the evaluation.";
-            setCurrentQuestion("Interview Completed");
-            setTranscript((prev) => [...prev, { role: "interviewer", content: conclusionMsg }]);
-            speakText(conclusionMsg);
+            concludeInterviewSession();
           }
         } catch (err) {
           console.error("Failed to send audio message:", err);
@@ -307,6 +394,7 @@ export default function InterviewRoom({
       const res = await fetch(`${API_BASE_URL}/interview/${sessionId}/message`, {
         method: "POST",
         headers,
+        referrerPolicy: "unsafe-url",
         body: JSON.stringify({ message: messageText }),
       });
 
@@ -320,12 +408,7 @@ export default function InterviewRoom({
         setTranscript((prev) => [...prev, { role: "interviewer", content: data.next_question }]);
         speakText(data.next_question);
       } else if (data.status === "completed" || data.status === "length_limited") {
-        setIsCompleted(true);
-        const conclusionMsg =
-          "Thank you for completing the technical interview! All responses have been captured for candidate scoring.";
-        setCurrentQuestion("Interview Completed");
-        setTranscript((prev) => [...prev, { role: "interviewer", content: conclusionMsg }]);
-        speakText(conclusionMsg);
+        concludeInterviewSession();
       }
     } catch (err) {
       console.error("Failed to send message:", err);
@@ -377,6 +460,44 @@ export default function InterviewRoom({
         </div>
 
         <div className="flex items-center gap-3">
+          {/* Real-time AI Proctor Status in Header */}
+          <div className="glass-panel px-3.5 py-1.5 rounded-full flex items-center gap-2 border border-white/10 text-xs shadow-inner">
+            <ShieldCheck size={16} weight="fill" className={isVideoOn ? "text-violet-400" : "text-amber-400"} />
+            <span className="text-[11px] font-medium text-white/70 hidden sm:inline">AI Proctor:</span>
+            {!isVideoOn ? (
+              <span className="text-[11px] text-amber-300 font-medium flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+                Camera Off
+              </span>
+            ) : !isProctoringReady ? (
+              <span className="text-[11px] text-zinc-400 font-medium flex items-center gap-1.5">
+                <span className="w-2 h-2 rounded-full bg-zinc-400 animate-pulse" />
+                Initializing...
+              </span>
+            ) : (
+              <span
+                className={`text-[11px] font-semibold flex items-center gap-1.5 ${
+                  visualStatus === "focused"
+                    ? "text-emerald-300"
+                    : visualStatus === "looking_away"
+                    ? "text-amber-300"
+                    : "text-rose-400"
+                }`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    visualStatus === "focused"
+                      ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]"
+                      : visualStatus === "looking_away"
+                      ? "bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.8)] animate-pulse"
+                      : "bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.8)] animate-pulse"
+                  }`}
+                />
+                {visualMessage}
+              </span>
+            )}
+          </div>
+
           <div className="glass-panel px-4 py-2 rounded-full flex items-center gap-2 border border-white/10">
             <Clock size={16} weight="light" className="text-white/70" />
             <span className="text-xs font-mono text-white/90">{formatTimer(elapsedSeconds)}</span>
@@ -398,8 +519,7 @@ export default function InterviewRoom({
               intensity={1.2}
               onClick={() => {
                 if (confirm("Are you sure you want to conclude this interview?")) {
-                  setIsCompleted(true);
-                  speakText("The interview has ended.");
+                  concludeInterviewSession();
                 }
               }}
             >
@@ -435,18 +555,124 @@ export default function InterviewRoom({
               transition={{ duration: 0.8, ease: [0.32, 0.72, 0, 1] }}
             >
               <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover -scale-x-100" />
+              {/* Eye Tracking & Face Recognition HUD Canvas Overlay */}
+              <canvas
+                ref={canvasRef}
+                className="w-full h-full object-cover -scale-x-100 pointer-events-none absolute inset-0 z-20"
+              />
             </motion.div>
+
+            {/* Interactive Eye Tracking & Proctoring Warning Pop-up */}
+            <AnimatePresence>
+              {warningAlert && (
+                <motion.div
+                  initial={{ opacity: 0, y: -25, scale: 0.94 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: -20, scale: 0.94 }}
+                  transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
+                  className="absolute top-6 left-1/2 -translate-x-1/2 z-50 w-[92%] max-w-md pointer-events-auto shadow-2xl"
+                >
+                  <div
+                    className={`p-4 rounded-2xl border backdrop-blur-2xl shadow-2xl flex items-start gap-3.5 transition-all duration-300 ${
+                      warningAlert.type === "MULTIPLE_FACES" || warningAlert.type === "NO_FACE"
+                        ? "bg-rose-950/90 border-rose-500/60 shadow-rose-950/70 text-white ring-1 ring-rose-500/40"
+                        : "bg-amber-950/90 border-amber-500/60 shadow-amber-950/70 text-white ring-1 ring-amber-500/40"
+                    }`}
+                  >
+                    <div
+                      className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 shadow-inner ${
+                        warningAlert.type === "MULTIPLE_FACES" || warningAlert.type === "NO_FACE"
+                          ? "bg-rose-500/20 text-rose-400 border border-rose-500/30"
+                          : "bg-amber-500/20 text-amber-400 border border-amber-500/30"
+                      }`}
+                    >
+                      {warningAlert.type === "NO_FACE" ? (
+                        <VideoCameraSlash size={22} weight="bold" />
+                      ) : warningAlert.type === "MULTIPLE_FACES" ? (
+                        <ShieldAlert size={22} className="text-rose-400" />
+                      ) : (
+                        <Eye size={22} className="text-amber-400" />
+                      )}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-xs font-bold tracking-tight text-white flex items-center gap-1.5">
+                          {warningAlert.title}
+                          <span
+                            className={`w-2 h-2 rounded-full animate-ping ${
+                              warningAlert.type === "MULTIPLE_FACES" || warningAlert.type === "NO_FACE"
+                                ? "bg-rose-400"
+                                : "bg-amber-400"
+                            }`}
+                          />
+                        </h3>
+                        <span
+                          className={`text-[9px] font-semibold px-2 py-0.5 rounded-full uppercase tracking-wider shrink-0 ${
+                            warningAlert.type === "MULTIPLE_FACES"
+                              ? "bg-rose-500/30 text-rose-200"
+                              : "bg-amber-500/30 text-amber-200"
+                          }`}
+                        >
+                          Attention Required
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-white/80 mt-1 leading-relaxed">
+                        {warningAlert.description}
+                      </p>
+                    </div>
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
+            {/* AI Visual Proctoring Floating Badge on Video Feed */}
+            {isVideoOn && (
+              <div className="absolute top-6 right-6 z-40 flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/70 backdrop-blur-md border border-white/15 text-xs shadow-xl transition-all duration-300">
+                <span
+                  className={`w-2 h-2 rounded-full transition-colors duration-300 ${
+                    !isProctoringReady
+                      ? "bg-amber-400 animate-pulse"
+                      : visualStatus === "focused"
+                      ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]"
+                      : visualStatus === "looking_away"
+                      ? "bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.8)] animate-pulse"
+                      : "bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.8)] animate-pulse"
+                  }`}
+                />
+                <span
+                  className={`text-[11px] font-medium tracking-wide ${
+                    !isProctoringReady
+                      ? "text-amber-200/90"
+                      : visualStatus === "focused"
+                      ? "text-emerald-300/90"
+                      : visualStatus === "looking_away"
+                      ? "text-amber-300/90"
+                      : "text-rose-300/90"
+                  }`}
+                >
+                  {!isProctoringReady ? "Initializing AI Vision..." : visualMessage}
+                </span>
+              </div>
+            )}
 
             {/* Camera Off State */}
             {!isVideoOn && (
-              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center text-white/30 gap-3">
-                <VideoCameraSlash size={36} weight="light" />
-                <span className="text-sm font-medium tracking-wide">Camera is off</span>
+              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center text-white/50 gap-3.5 bg-zinc-950/70 backdrop-blur-sm">
+                <div className="w-14 h-14 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center text-amber-400 shadow-inner">
+                  <VideoCameraSlash size={28} weight="light" />
+                </div>
+                <div className="text-center">
+                  <span className="text-sm font-semibold text-white/80">Camera Inactive</span>
+                  <p className="text-xs text-white/40 max-w-xs mt-1">
+                    AI visual safety & eye-tracking requires camera access during the live interview.
+                  </p>
+                </div>
                 <button
                   onClick={() => toggleMedia("video")}
-                  className="text-xs text-white/60 hover:text-white underline underline-offset-4"
+                  className="mt-1 px-4 py-2 rounded-full bg-violet-600 hover:bg-violet-500 text-xs font-semibold text-white transition-all shadow-lg shadow-violet-600/30 flex items-center gap-2 cursor-pointer active:scale-95"
                 >
-                  Turn On Camera
+                  <VideoCamera size={16} weight="fill" />
+                  Enable Camera for AI Proctoring
                 </button>
               </div>
             )}

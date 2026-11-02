@@ -2,6 +2,7 @@ import logging
 import os
 import sys
 import uuid
+from datetime import datetime, timezone
 from typing import Dict, Optional
 from fastapi import APIRouter, File, HTTPException, UploadFile, status, Depends, Request, Response, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,64 +16,41 @@ if _backend_dir not in sys.path:
 
 logger = logging.getLogger(__name__)
 
-try:
-    from routers.auth import limiter
-    from api.deps import verify_interview_token, get_db
-    from core.security import create_interview_token
-    from core.llm import llm_evaluator
-    from services.rubric_scoring import calculate_verdict
-    from core.session import session_store
-    from core.stt import stt_transcriber
-    from core.interview_store import interview_store
-    from models.interview import Interview
-    from models.role import Role
-    from models.company import Company
-    from models.schemas import (
-        CandidateMessageRequest,
-        CandidateMessageResponse,
-        RubricEvidenceItem,
-        SessionStatusResponse,
-        StartInterviewRequest,
-        StartInterviewResponse,
-        VerdictResult,
-        InterviewConfig,
-        InterviewDetailsResponse,
-        JoinInterviewRequest,
-        JoinInterviewResponse,
-    )
-    import rubric_config
-except ImportError:
-    from backend.routers.auth import limiter
-    from backend.api.deps import verify_interview_token, get_db
-    from backend.core.security import create_interview_token
-    from backend.core.llm import llm_evaluator
-    from backend.services.rubric_scoring import calculate_verdict
-    from backend.core.session import session_store
-    from backend.core.stt import stt_transcriber
-    from backend.core.interview_store import interview_store
-    from backend.models.interview import Interview
-    from backend.models.role import Role
-    from backend.models.company import Company
-    from backend.models.schemas import (
-        CandidateMessageRequest,
-        CandidateMessageResponse,
-        RubricEvidenceItem,
-        SessionStatusResponse,
-        StartInterviewRequest,
-        StartInterviewResponse,
-        VerdictResult,
-        InterviewConfig,
-        InterviewDetailsResponse,
-        JoinInterviewRequest,
-        JoinInterviewResponse,
-    )
-    import backend.rubric_config as rubric_config
+from routers.auth import limiter
+from api.deps import verify_interview_token, get_db
+from core.security import create_interview_token
+from core.llm import llm_evaluator
+from core.config import settings
+from services.rubric_scoring import calculate_verdict
+from core.session import session_store
+from core.stt import stt_transcriber
+from core.interview_store import interview_store
+from models.interview import Interview
+from models.role import Role
+from models.company import Company
+from dal import get_dal
+from models.schemas import (
+    CandidateMessageRequest,
+    CandidateMessageResponse,
+    RubricEvidenceItem,
+    SessionStatusResponse,
+    StartInterviewRequest,
+    StartInterviewResponse,
+    VerdictResult,
+    InterviewConfig,
+    InterviewDetailsResponse,
+    JoinInterviewRequest,
+    JoinInterviewResponse,
+    TelemetryBatchRequest,
+    TelemetryBatchResponse,
+)
+import rubric_config
 
 router = APIRouter(prefix="/interview", tags=["interview"])
 
 
 async def _resolve_interview_metadata(code: str, db: AsyncSession) -> Optional[dict]:
-    """Helper to find interview config in memory store or database."""
+    """Helper to find interview config in memory store or database by UUID, access_code, or token."""
     clean_code = code.strip()
 
     # 1. Check in-memory store
@@ -107,17 +85,10 @@ async def _resolve_interview_metadata(code: str, db: AsyncSession) -> Optional[d
             "config": demo_config,
         }
 
-    # 3. Check database
+    # 3. Check database (supports UUID, access_code, or token)
     try:
-        query = select(Interview).options(selectinload(Interview.role).selectinload(Role.company))
-        try:
-            target_uuid = uuid.UUID(clean_code)
-            stmt = query.where(Interview.id == target_uuid)
-        except ValueError:
-            stmt = query.where(Interview.token == clean_code)
-
-        res = await db.execute(stmt)
-        interview_record = res.scalar_one_or_none()
+        dal = get_dal(db)
+        interview_record = await dal.get_interview_by_code(clean_code)
 
         if interview_record:
             role_title = interview_record.role.title if interview_record.role else "Software Engineer"
@@ -136,6 +107,8 @@ async def _resolve_interview_metadata(code: str, db: AsyncSession) -> Optional[d
                     job_description=interview_record.role.description if interview_record.role else "",
                     questions=[{"id": f"q{i+1}", "text": q["text"], "maps_to": list(rubric.keys())} for i, q in enumerate(rubric_config.QUESTIONS)],
                     rubric_criteria=rubric,
+                    access_code=interview_record.access_code,
+                    candidate_email=interview_record.candidate_email,
                 )
                 interview_store.create_interview(cached_config)
 
@@ -143,7 +116,7 @@ async def _resolve_interview_metadata(code: str, db: AsyncSession) -> Optional[d
                 "id": record_id,
                 "role_title": role_title,
                 "company_name": company_name,
-                "duration_minutes": 30,
+                "duration_minutes": cached_config.duration_minutes if cached_config else 30,
                 "config": cached_config,
                 "db_record": interview_record,
             }
@@ -175,10 +148,14 @@ async def get_interview_details(code: str, db: AsyncSession = Depends(get_db)):
 @router.post("/join", response_model=JoinInterviewResponse)
 async def join_interview(
     req_data: JoinInterviewRequest,
+    request: Request,
     response: Response,
     db: AsyncSession = Depends(get_db),
 ):
-    """Verifies candidate credentials and issues candidate session token."""
+    """
+    Verifies candidate credentials, validates single-use access code and expiration,
+    records usage in DB, and issues candidate session token with 'seb': true and client IP.
+    """
     meta = await _resolve_interview_metadata(req_data.interview_code, db)
     if not meta:
         raise HTTPException(
@@ -186,28 +163,80 @@ async def join_interview(
             detail="Invalid interview code. Please verify the code or link provided by your recruiter.",
         )
 
-    interview_id = meta["id"]
-    token = create_interview_token(interview_id=interview_id, candidate_email=req_data.candidate_email)
+    db_record: Optional[Interview] = meta.get("db_record")
+    now_utc = datetime.now(timezone.utc)
 
-    # If linked to a DB record, update candidate details
-    if "db_record" in meta and meta["db_record"]:
+    # Validate single-use, expiration, and candidate email if DB record is present
+    if db_record:
+        # Check single-use
+        if db_record.access_code_used or db_record.status in ("completed", "length_limited"):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="This access code has already been used. Each interview link or code is single-use.",
+            )
+
+        # Check expiration
+        if db_record.access_code_expires_at:
+            expires_at = db_record.access_code_expires_at
+            if expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=timezone.utc)
+            if now_utc > expires_at:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="This access code has expired. Please contact your recruiter for a new link.",
+                )
+
+        # Check candidate email tie (unless generic placeholder)
+        if db_record.candidate_email and not db_record.candidate_email.endswith("@applicant.com"):
+            if db_record.candidate_email.strip().lower() != req_data.candidate_email.strip().lower():
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"This access code was issued specifically for a different candidate email ({db_record.candidate_email}).",
+                )
+
+    interview_id = meta["id"]
+    duration_minutes = meta.get("duration_minutes", 30)
+
+    # Extract client IP
+    client_ip = request.headers.get("x-forwarded-for")
+    if client_ip:
+        client_ip = client_ip.split(",")[0].strip()
+    elif request.client:
+        client_ip = request.client.host
+    else:
+        client_ip = "127.0.0.1"
+
+    # Generate token with "seb": true, request IP, and duration + buffer
+    token = create_interview_token(
+        interview_id=interview_id,
+        candidate_email=req_data.candidate_email.strip(),
+        duration_minutes=duration_minutes,
+        buffer_minutes=15,
+        client_ip=client_ip,
+        seb=True,
+    )
+
+    # Update candidate DB info and mark access code used
+    if db_record:
         try:
-            db_record = meta["db_record"]
-            db_record.candidate_name = req_data.candidate_name.strip()
-            db_record.candidate_email = req_data.candidate_email.strip()
-            if db_record.status == "created":
-                db_record.status = "in_progress"
-            await db.commit()
+            dal = get_dal(db)
+            await dal.mark_interview_started(
+                interview_record=db_record,
+                candidate_name=req_data.candidate_name,
+                candidate_email=req_data.candidate_email,
+                started_at=now_utc,
+            )
         except Exception as e:
             logger.warning(f"Failed to update candidate DB info on join: {e}")
 
-    # Set candidate auth cookie for seamless browser calls
+    # Set candidate auth cookie for seamless browser calls with httponly=True
+    cookie_max_age = (duration_minutes + 15) * 60
     response.set_cookie(
         key="candidate_token",
         value=token,
-        httponly=False,
+        httponly=True,
         samesite="lax",
-        max_age=86400 * 3,
+        max_age=cookie_max_age,
         path="/",
     )
 
@@ -217,7 +246,7 @@ async def join_interview(
         token_type="bearer",
         role_title=meta["role_title"],
         company_name=meta["company_name"],
-        duration_minutes=meta["duration_minutes"],
+        duration_minutes=duration_minutes,
         candidate_name=req_data.candidate_name,
         candidate_email=req_data.candidate_email,
     )
@@ -240,7 +269,6 @@ def start_interview(
     if target_interview_id:
         config = interview_store.get_interview(target_interview_id)
         if not config:
-            # Fall back to default rubric config if not explicitly found
             logger.info(f"Custom interview {target_interview_id} not in memory, using default rubric config.")
 
     session = session_store.create_session(candidate_id=candidate_id, config=config)
@@ -267,7 +295,10 @@ def start_interview(
 
 
 def _process_candidate_turn(
-    session_id: str, candidate_text: str, transcript: Optional[str] = None
+    session_id: str,
+    candidate_text: str,
+    transcript: Optional[str] = None,
+    audio_url: Optional[str] = None,
 ) -> CandidateMessageResponse:
     """Core interview turn handler shared by typed text and transcribed audio messages."""
     session = session_store.get_session(session_id)
@@ -285,10 +316,11 @@ def _process_candidate_turn(
             is_followup=False,
             verdict=session.verdict,
             transcript=transcript or candidate_text,
+            audio_url=audio_url,
         )
 
     # 1. Record candidate response turn
-    session.add_turn(role="candidate", content=candidate_text)
+    session.add_turn(role="candidate", content=candidate_text, audio_url=audio_url)
 
     # 2. Delegate to dialogue manager
     try:
@@ -324,31 +356,69 @@ def _process_candidate_turn(
         is_followup=is_followup,
         verdict=verdict_res,
         transcript=transcript,
+        audio_url=audio_url,
     )
+
+
+async def _finalize_interview_session(session_id: str, bg_tasks: BackgroundTasks):
+    """
+    Cleanly transition an interview session to completed, persist turn transcripts
+    to SQLite, mark status as 'completed', and queue asynchronous report synthesis.
+    """
+    session = session_store.get_session(session_id)
+    if not session:
+        return
+    session.status = "completed"
+    raw_id = getattr(session, "interview_id", None) or session_id
+    try:
+        target_uuid = uuid.UUID(str(raw_id))
+    except Exception:
+        target_uuid = None
+
+    if target_uuid:
+        try:
+            from core.database import AsyncSessionLocal
+            from dal import get_dal
+            from services.report_generator import report_generator
+            async with AsyncSessionLocal() as db_session:
+                dal = get_dal(db_session)
+                if session.transcripts:
+                    await dal.save_transcripts(target_uuid, session.transcripts)
+                await dal.mark_interview_completed(target_uuid)
+            bg_tasks.add_task(report_generator.generate_report_background, target_uuid)
+            logger.info(f"[INTERVIEW] Finalized interview {target_uuid} and scheduled report synthesis.")
+        except Exception as e:
+            logger.error(f"[INTERVIEW] Failed during interview session finalization: {e}")
 
 
 @router.post("/{session_id}/message", response_model=CandidateMessageResponse)
 @limiter.limit("20/minute")
-def submit_candidate_message(request: Request, session_id: str, req_data: CandidateMessageRequest, bg_tasks: BackgroundTasks, token_payload: dict = Depends(verify_interview_token)):
+async def submit_candidate_message(
+    request: Request,
+    session_id: str,
+    req_data: CandidateMessageRequest,
+    bg_tasks: BackgroundTasks,
+    token_payload: dict = Depends(verify_interview_token),
+):
     """Processes candidate typed text response through interview loop."""
-    response = _process_candidate_turn(session_id, candidate_text=req_data.message)
+    import asyncio
+    response = await asyncio.to_thread(_process_candidate_turn, session_id, candidate_text=req_data.message)
     if response.status in ("completed", "length_limited"):
-        try:
-            try:
-                from services.report_generator import report_generator
-            except ImportError:
-                from backend.services.report_generator import report_generator
-            interview_uuid = uuid.UUID(session_id)
-            bg_tasks.add_task(report_generator.generate_report_background, interview_uuid)
-        except (ValueError, TypeError, AttributeError):
-            logger.debug(f"Session {session_id} is not a valid UUID; skipping background report generation.")
+        await _finalize_interview_session(session_id, bg_tasks)
     return response
 
 
 @router.post("/{session_id}/audio-message", response_model=CandidateMessageResponse)
 @limiter.limit("20/minute")
-async def submit_candidate_audio_message(request: Request, session_id: str, bg_tasks: BackgroundTasks, file: UploadFile = File(...), token_payload: dict = Depends(verify_interview_token)):
-    """Transcribes audio message via Groq Whisper v3 and feeds transcript through interview loop."""
+async def submit_candidate_audio_message(
+    request: Request,
+    session_id: str,
+    bg_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    token_payload: dict = Depends(verify_interview_token),
+):
+    """Transcribes audio message via Groq Whisper and feeds transcript through interview loop."""
+    import asyncio
     session = session_store.get_session(session_id)
     if not session:
         raise HTTPException(
@@ -375,7 +445,7 @@ async def submit_candidate_audio_message(request: Request, session_id: str, bg_t
     
     filename = file.filename or "audio.webm"
     try:
-        transcript = stt_transcriber.transcribe_audio(audio_bytes, filename=filename)
+        transcript = await asyncio.to_thread(stt_transcriber.transcribe_audio, audio_bytes, filename=filename)
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -388,20 +458,49 @@ async def submit_candidate_audio_message(request: Request, session_id: str, bg_t
             detail="Could not detect clear speech in the recording. Please speak clearly and try again.",
         )
 
-    response = _process_candidate_turn(
-        session_id, candidate_text=transcript.strip(), transcript=transcript.strip()
+    # Persist audio recording locally on disk
+    audio_url = None
+    try:
+        session_audio_dir = os.path.join(settings.AUDIO_UPLOAD_DIR, str(session_id))
+        os.makedirs(session_audio_dir, exist_ok=True)
+        saved_filename = f"{uuid.uuid4().hex}_{filename}"
+        saved_path = os.path.join(session_audio_dir, saved_filename)
+        with open(saved_path, "wb") as f:
+            f.write(audio_bytes)
+        audio_url = f"/uploads/audio/{session_id}/{saved_filename}"
+    except Exception as audio_err:
+        logger.warning(f"Could not persist audio recording locally: {audio_err}")
+
+    response = await asyncio.to_thread(
+        _process_candidate_turn,
+        session_id,
+        candidate_text=transcript.strip(),
+        transcript=transcript.strip(),
+        audio_url=audio_url,
     )
     if response.status in ("completed", "length_limited"):
-        try:
-            try:
-                from services.report_generator import report_generator
-            except ImportError:
-                from backend.services.report_generator import report_generator
-            interview_uuid = uuid.UUID(session_id)
-            bg_tasks.add_task(report_generator.generate_report_background, interview_uuid)
-        except (ValueError, TypeError, AttributeError):
-            logger.debug(f"Session {session_id} is not a valid UUID; skipping background report generation.")
+        await _finalize_interview_session(session_id, bg_tasks)
     return response
+
+
+@router.post("/{session_id}/end")
+async def end_interview_session(
+    session_id: str,
+    bg_tasks: BackgroundTasks,
+    token_payload: dict = Depends(verify_interview_token),
+):
+    """
+    Explicitly ends an interview session, persists transcripts to DB,
+    marks interview as completed in SQLite, and triggers background report generation.
+    """
+    session = session_store.get_session(session_id)
+    if not session:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Interview session '{session_id}' not found.",
+        )
+    await _finalize_interview_session(session_id, bg_tasks)
+    return {"status": "completed", "session_id": session_id, "message": "Interview completed successfully"}
 
 
 @router.get("/{session_id}/status", response_model=SessionStatusResponse)
@@ -425,4 +524,46 @@ def get_session_status(session_id: str, token_payload: dict = Depends(verify_int
         conversation_history=session.conversation_history,
         rubric_evidence=session.rubric_evidence,
         verdict=session.verdict,
+    )
+
+
+@router.post("/{session_id}/telemetry", response_model=TelemetryBatchResponse)
+@limiter.limit("60/minute")
+async def record_interview_telemetry(
+    request: Request,
+    session_id: str,
+    req_data: TelemetryBatchRequest,
+    db: AsyncSession = Depends(get_db),
+    token_payload: dict = Depends(verify_interview_token),
+):
+    """
+    Ingests batch visual proctoring events (face absence, multi-face, off-screen gaze).
+    Records into active database (SQLite) linked to the interview session.
+    """
+    try:
+        interview_uuid = uuid.UUID(session_id)
+    except ValueError:
+        interview_uuid = None
+
+    recorded_count = 0
+    if interview_uuid:
+        raw_events = [
+            {
+                "event_type": item.event_type,
+                "severity": item.severity,
+                "duration_seconds": item.duration_seconds,
+                "timestamp": item.timestamp,
+                "metadata": item.metadata,
+            }
+            for item in req_data.events
+        ]
+        dal = get_dal(db)
+        recorded_count = await dal.record_telemetry_batch(
+            interview_id=interview_uuid,
+            events=raw_events,
+        )
+
+    return TelemetryBatchResponse(
+        status="ok",
+        events_recorded=recorded_count or len(req_data.events),
     )

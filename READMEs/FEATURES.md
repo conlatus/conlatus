@@ -1,5 +1,10 @@
 # Features
 
+- [Safe Exam Browser (SEB) Enforcement & Gate Lockdown](../docs/seb-enforcement-and-gate-lockdown.md) - Enforced route-level SEB lockdown across all interview entry portals, eliminated conflicting local env overrides, and integrated seamless protocol deep-linking.
+- [Session Lifecycle, Logging & Performance Optimization](../docs/session-lifecycle-and-reporting-optimization.md) - Resolved active session / evaluating state desynchronization, implemented explicit interview concluding endpoint, offloaded Whisper STT and LLM processing to worker threads, and added rotating file logging (`logs/conlatus.log`) with request metrics.
+- [Single Root Environment Configuration Unification](../docs/root-env-unification.md) - Consolidated all environment variables into a single root .env file with directory-agnostic canonical path discovery and SQLite path normalization.
+- [Unified Conlatus Platform](../docs/unified-conlatus-platform.md) - Full-stack unification of AI screening, Safe Exam Browser anti-cheat lockdown, computer-vision eye/head proctoring, and modular SQLite Data Access Layer.
+
 - [Dynamic Interview Link Generation](../docs/dynamic-interview-links.md) - Allows admins to dynamically configure AI interviews and generate shareable links for candidates.
 - [Resilient Audio Interview Lifecycle](../docs/resilient-audio-interview-lifecycle.md) - Comprehensive multi-turn audio processing, transient error retry loops, and clean interview completion handling.
 - [Standalone Full-Stack Architecture Refactoring](../docs/codebase-refactoring.md) - Clean separation of `/backend` and `/frontend`, dynamic import resolution, and single-command lifecycle orchestration.

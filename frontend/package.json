@@ -9,6 +9,7 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@mediapipe/tasks-vision": "^1.2.0",
     "@phosphor-icons/react": "^2.1.10",
     "framer-motion": "^12.43.0",
     "i": "^0.3.7",

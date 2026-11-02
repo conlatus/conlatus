@@ -30,23 +30,21 @@ class SessionState(BaseModel):
     last_raw_llm_response: Optional[str] = None
     interview_config: Optional[InterviewConfig] = None
 
-
-    def add_turn(self, role: str, content: str) -> Turn:
+    def add_turn(self, role: str, content: str, audio_url: Optional[str] = None) -> Turn:
         now_str = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        turn = Turn(role=role, content=content, timestamp=now_str)
+        turn = Turn(role=role, content=content, timestamp=now_str, audio_url=audio_url)
         self.conversation_history.append(turn)
         self.total_turns += 1
         return turn
 
 
 class SessionStore:
-    """In-memory session store for MVP Step 1."""
+    """In-memory session store."""
 
     def __init__(self):
         self._sessions: Dict[str, SessionState] = {}
 
     def create_session(self, candidate_id: str = "candidate-1", config: Optional[InterviewConfig] = None) -> SessionState:
-        # If no dynamic config is provided, we fall back to global rubric_config (for tests/legacy)
         if not config:
             rubric_config.validate_rubric_config()
             session = SessionState(candidate_id=candidate_id)
@@ -67,5 +65,4 @@ class SessionStore:
         self._sessions.clear()
 
 
-# Global in-process store instance
 session_store = SessionStore()

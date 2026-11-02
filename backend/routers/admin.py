@@ -1,7 +1,7 @@
 import uuid
 import logging
 from typing import List, Optional
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -10,6 +10,7 @@ from sqlalchemy.orm import selectinload
 from api.deps import get_current_admin, get_db
 from models.schemas import CreateInterviewRequest, CreateInterviewResponse, InterviewConfig
 from core.interview_store import interview_store
+from core.security import generate_access_code
 from models.interview import Interview
 from models.role import Role
 from models.company import Company
@@ -102,6 +103,22 @@ async def create_interview(
             })
 
     interview_uuid = uuid.uuid4()
+    # Generate cryptographic random single-use access code
+    access_code = generate_access_code(10)
+    duration_hours = max(int(request.access_code_duration_hours or 24), 1)
+    access_code_expires_at = datetime.now(timezone.utc) + timedelta(hours=duration_hours)
+
+    cand_email = (
+        request.candidate_email.strip()
+        if request.candidate_email and request.candidate_email.strip()
+        else f"candidate-{str(interview_uuid)[:8]}@applicant.com"
+    )
+    cand_name = (
+        request.candidate_name.strip()
+        if request.candidate_name and request.candidate_name.strip()
+        else "Pending Candidate"
+    )
+
     config = InterviewConfig(
         id=str(interview_uuid),
         role_title=role,
@@ -111,12 +128,14 @@ async def create_interview(
         questions=questions,
         rubric_criteria=rubric_criteria,
         max_followups=2,
-        verdict_threshold=3.0
+        verdict_threshold=3.0,
+        access_code=access_code,
+        candidate_email=cand_email,
     )
 
     interview_id = interview_store.create_interview(config)
 
-    # Persist in DB so candidate table reflects this session
+    # Persist in DB with access_code, single-use, configurable expiry (24h default)
     try:
         # Find or create company
         comp_stmt = select(Company).where(Company.name == company)
@@ -147,9 +166,12 @@ async def create_interview(
             id=interview_uuid,
             role_id=db_role.id,
             user_id=current_admin.id if current_admin else None,
-            candidate_name="Pending Candidate",
-            candidate_email=f"candidate-{str(interview_uuid)[:8]}@applicant.com",
+            candidate_name=cand_name,
+            candidate_email=cand_email,
             token=f"tok_{str(interview_uuid).replace('-', '')[:16]}",
+            access_code=access_code,
+            access_code_expires_at=access_code_expires_at,
+            access_code_used=False,
             status="created",
         )
         db.add(db_interview)
@@ -157,7 +179,10 @@ async def create_interview(
     except Exception as e:
         logger.warning(f"Could not persist interview to DB: {e}")
     
-    return CreateInterviewResponse(interview_id=interview_id)
+    return CreateInterviewResponse(
+        interview_id=interview_id,
+        access_code=access_code,
+    )
 
 
 @router.get("/overview", response_model=AdminOverviewResponse)
@@ -181,70 +206,82 @@ async def get_admin_overview(
     pending_interviews = 0
     total_score = 0.0
     scored_count = 0
-    passed_count = 0
+    strong_hires = 0
+    hires = 0
+    no_hires = 0
 
-    candidate_items: List[CandidateListItem] = []
+    recent_candidates: List[CandidateListItem] = []
 
     for inv in interviews:
         status_norm = inv.status.lower()
-        if status_norm in ("completed", "length_limited"):
+        has_report = inv.report is not None
+        is_completed = has_report or status_norm in ("completed", "length_limited")
+
+        if is_completed:
             completed_interviews += 1
-        elif status_norm in ("in_progress", "active"):
+            norm_status = "completed"
+        elif status_norm == "in_progress":
             in_progress_interviews += 1
+            norm_status = "in-progress"
         else:
             pending_interviews += 1
+            norm_status = "pending"
 
-        overall_score = None
-        recommendation = None
-        human_decision = None
-
+        score = None
+        rec = None
+        dec = None
         if inv.report:
-            overall_score = round(inv.report.overall_score, 1)
-            recommendation = inv.report.recommendation
-            human_decision = inv.report.human_decision
+            score = round(inv.report.overall_score, 1)
+            rec = inv.report.recommendation
+            dec = inv.report.human_decision
             total_score += inv.report.overall_score
             scored_count += 1
-            if inv.report.overall_score >= 3.0 or (recommendation and "hire" in recommendation.lower() and "no" not in recommendation.lower()):
-                passed_count += 1
 
-        candidate_items.append(
-            CandidateListItem(
-                id=inv.id,
-                candidate_name=inv.candidate_name,
-                candidate_email=inv.candidate_email,
-                role_title=inv.role.title if inv.role else "Software Engineer",
-                company_name=inv.role.company.name if inv.role and inv.role.company else "Conlatus",
-                status="completed" if status_norm in ("completed", "length_limited") else ("in-progress" if status_norm == "in_progress" else "pending"),
-                overall_score=overall_score,
-                recommendation=recommendation,
-                human_decision=human_decision,
-                token=inv.token,
-                created_at=inv.created_at,
-                completed_at=inv.completed_at,
+            if rec == "strong_hire":
+                strong_hires += 1
+            elif rec == "hire":
+                hires += 1
+            elif rec == "no_hire":
+                no_hires += 1
+
+        role_title = inv.role.title if inv.role else "Software Engineer"
+        comp_name = inv.role.company.name if inv.role and inv.role.company else "Conlatus"
+
+        if len(recent_candidates) < 10:
+            recent_candidates.append(
+                CandidateListItem(
+                    id=inv.id,
+                    candidate_name=inv.candidate_name,
+                    candidate_email=inv.candidate_email,
+                    role_title=role_title,
+                    company_name=comp_name,
+                    status=norm_status,
+                    overall_score=score,
+                    recommendation=rec,
+                    human_decision=dec,
+                    token=inv.token,
+                    created_at=inv.created_at,
+                    completed_at=inv.completed_at,
+                )
             )
-        )
 
     avg_score = round(total_score / scored_count, 1) if scored_count > 0 else 0.0
-    pass_rate = round((passed_count / scored_count) * 100, 1) if scored_count > 0 else 0.0
+    pending_interviews = max(0, total_interviews - completed_interviews - in_progress_interviews)
+    pass_rate = round(((strong_hires + hires) / scored_count * 100), 1) if scored_count > 0 else 0.0
 
-    # Generate alerts based on live data
     alerts: List[DashboardAlert] = []
-    
-    # 1. Check for completed candidates awaiting human decision
-    pending_reviews = [c for c in candidate_items if c.status == "completed" and not c.human_decision]
-    if pending_reviews:
+    unreviewed = [c for c in recent_candidates if c.status == "completed" and not c.human_decision]
+    if unreviewed:
         alerts.append(
             DashboardAlert(
                 id="alert-pending-decision",
                 type="warning",
                 title="Action Required: Unreviewed Candidates",
-                message=f"{len(pending_reviews)} completed interview session(s) awaiting recruiter sign-off.",
-                timestamp="Just now",
+                message=f"{len(unreviewed)} completed interview session(s) awaiting recruiter review.",
+                timestamp=datetime.now(timezone.utc).isoformat(),
             )
         )
-
-    # 2. Check for strong candidates
-    top_candidates = [c for c in candidate_items if (c.overall_score or 0) >= 4.2]
+    top_candidates = [c for c in recent_candidates if (c.overall_score or 0) >= 4.2]
     if top_candidates:
         alerts.append(
             DashboardAlert(
@@ -252,18 +289,16 @@ async def get_admin_overview(
                 type="success",
                 title="High-Potential Candidate Alert",
                 message=f"{top_candidates[0].candidate_name} scored {top_candidates[0].overall_score}/5.0 for {top_candidates[0].role_title}.",
-                timestamp="2 hours ago",
+                timestamp=datetime.now(timezone.utc).isoformat(),
             )
         )
-
-    # 3. System status
     alerts.append(
         DashboardAlert(
             id="alert-system-ok",
             type="info",
-            title="Interview Synthesis Engine Active",
-            message="Groq Whisper v3 and OpenAI GPT-OSS-120B pipeline operational with zero reported latency spikes.",
-            timestamp="Live",
+            title="AI Proctor & Evaluation Pipeline Operational",
+            message="Safe Exam Browser guard, MediaPipe vision proctoring, and SQLite DAL active with zero reported anomalies.",
+            timestamp=datetime.now(timezone.utc).isoformat(),
         )
     )
 
@@ -274,7 +309,7 @@ async def get_admin_overview(
         pending_interviews=pending_interviews,
         average_score=avg_score,
         pass_rate=pass_rate,
-        recent_candidates=candidate_items[:6],
+        recent_candidates=recent_candidates,
         alerts=alerts,
     )
 
@@ -305,7 +340,9 @@ async def list_candidates(
         comp_name = inv.role.company.name if inv.role and inv.role.company else "Conlatus"
         
         status_norm = inv.status.lower()
-        norm_status = "completed" if status_norm in ("completed", "length_limited") else ("in-progress" if status_norm == "in_progress" else "pending")
+        has_report = inv.report is not None
+        is_completed = has_report or status_norm in ("completed", "length_limited")
+        norm_status = "completed" if is_completed else ("in-progress" if status_norm == "in_progress" else "pending")
 
         # Apply status filter
         if status_filter:
@@ -369,8 +406,8 @@ async def get_candidate_detail(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate interview not found")
 
     report = inv.report
-    # If completed but report not generated yet, try lazy generation
-    if not report and inv.status in ("completed", "length_limited"):
+    # If report missing and interview completed or has recorded dialogue/transcripts, synthesize report
+    if not report and (inv.status in ("completed", "length_limited") or (inv.transcripts and len(inv.transcripts) > 0)):
         try:
             report = await report_generator.generate_report(interview_id=interview_id, db_session=db)
         except Exception as e:
@@ -388,7 +425,7 @@ async def get_candidate_detail(
                 "audio_url": t.audio_url,
             })
 
-    norm_status = "completed" if inv.status in ("completed", "length_limited") else ("in-progress" if inv.status == "in_progress" else "pending")
+    norm_status = "completed" if (report is not None or inv.status in ("completed", "length_limited")) else ("in-progress" if inv.status == "in_progress" else "pending")
 
     return CandidateDetailResponse(
         id=inv.id,

@@ -50,6 +50,19 @@ export interface CandidateDetailResponse {
     growth_areas?: string[];
     communication?: string;
     flags?: string[];
+    integrity_telemetry?: {
+      integrity_score?: number;
+      total_events?: number;
+      critical_events?: number;
+      medium_events?: number;
+      low_events?: number;
+      events_summary?: Array<{
+        event_type: string;
+        severity: string;
+        duration_seconds: number;
+        timestamp: string | null;
+      }>;
+    };
   } | null;
   human_decision: string | null;
   human_notes: string | null;
@@ -79,29 +92,61 @@ export interface AdminOverviewResponse {
 export interface AdminSettingsPayload {
   model_provider: string;
   model_name: string;
-  default_duration: number;
+  default_duration?: number;
   rubric_threshold: number;
   company_name: string;
   company_logo?: string | null;
   recruiter_email?: string | null;
-  email_notifications: boolean;
-  alert_on_finish: boolean;
+  email_notifications?: boolean;
+  alert_on_finish?: boolean;
   groq_api_key_configured: boolean;
   anthropic_api_key_configured: boolean;
   openai_api_key_configured: boolean;
+  max_turns?: number;
+  voice_enabled?: boolean;
+  accent_color?: string;
+  dark_mode?: boolean;
+}
+
+export interface CandidateDecisionRequest {
+  decision: "hired" | "rejected" | "next_round" | "under_review";
+  notes?: string;
+}
+
+export interface AutonomousQuestionsRequest {
+  role_title: string;
+  topics: string[];
+  seniority_level: string;
+  job_description?: string;
+}
+
+export interface SynthesizedQuestion {
+  id: string;
+  text: string;
+  competency_tag: string;
+  difficulty: number;
+  expected_signals: string;
+  rubric_criteria?: Record<string, any>;
+}
+
+export interface AutonomousQuestionsResponse {
+  role_title: string;
+  seniority_level: string;
+  questions: SynthesizedQuestion[];
+  model_used: string;
 }
 
 const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
-function getAuthHeaders(): HeadersInit {
+export function getAuthHeaders(): HeadersInit {
   let token: string | null = null;
   if (typeof window !== "undefined") {
     token =
       localStorage.getItem("access_token") ||
       localStorage.getItem("admin_token");
     if (!token) {
-      const match = document.cookie.match(new RegExp("(^| )auth_token=([^;]+)"));
-      if (match) token = match[2];
+      const match = document.cookie.match(new RegExp("(^| )(admin_token|auth_token)=([^;]+)"));
+      if (match) token = match[3];
     }
   }
 
@@ -112,16 +157,20 @@ function getAuthHeaders(): HeadersInit {
 }
 
 export function handleAuthError(res: Response) {
-  if (res.status === 401 && typeof window !== "undefined") {
-    // Clear invalid or stale admin credentials
-    localStorage.removeItem("access_token");
-    localStorage.removeItem("admin_token");
-    document.cookie = "auth_token=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;";
-    
-    // Redirect to login if currently on an admin page
-    if (window.location.pathname.startsWith("/admin") && !window.location.pathname.startsWith("/admin/login")) {
-      const redirectUrl = `/admin/login?redirect=${encodeURIComponent(window.location.pathname)}`;
-      window.location.href = redirectUrl;
+  if ((res.status === 401 || res.status === 403) && typeof window !== "undefined") {
+    const isCandidatePath = window.location.pathname.startsWith("/interview");
+    if (!isCandidatePath) {
+      // Clear invalid or stale admin credentials
+      localStorage.removeItem("access_token");
+      localStorage.removeItem("admin_token");
+      document.cookie = "auth_token=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;";
+      document.cookie = "admin_token=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;";
+      
+      // Redirect to login if currently on an admin page
+      if (window.location.pathname.startsWith("/admin") && !window.location.pathname.startsWith("/admin/login")) {
+        const redirectUrl = `/admin/login?redirect=${encodeURIComponent(window.location.pathname)}`;
+        window.location.href = redirectUrl;
+      }
     }
   }
 }

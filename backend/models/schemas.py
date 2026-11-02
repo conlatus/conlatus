@@ -6,6 +6,7 @@ class Turn(BaseModel):
     role: str = Field(..., description="'interviewer' or 'candidate'")
     content: str = Field(..., description="Text content of the turn")
     timestamp: str = Field(..., description="ISO timestamp string")
+    audio_url: Optional[str] = None
 
 
 class RubricEvidenceItem(BaseModel):
@@ -47,6 +48,7 @@ class CandidateMessageResponse(BaseModel):
     is_followup: bool = False
     verdict: Optional[VerdictResult] = None
     transcript: Optional[str] = None
+    audio_url: Optional[str] = None
 
 
 class SessionStatusResponse(BaseModel):
@@ -72,6 +74,8 @@ class InterviewConfig(BaseModel):
     rubric_criteria: Dict[str, dict]
     verdict_threshold: float = 3.0
     max_followups: int = 2
+    access_code: Optional[str] = None
+    candidate_email: Optional[str] = None
 
 
 class CreateInterviewRequest(BaseModel):
@@ -79,6 +83,9 @@ class CreateInterviewRequest(BaseModel):
     company_name: str
     duration_minutes: int
     job_description: str
+    candidate_email: Optional[str] = None
+    candidate_name: Optional[str] = None
+    access_code_duration_hours: Optional[int] = 24  # Default 24h as requested
     rubric_tags: List[str]
     custom_questions: List[str]
     generated_questions: Optional[List[Dict]] = None
@@ -86,6 +93,7 @@ class CreateInterviewRequest(BaseModel):
 
 class CreateInterviewResponse(BaseModel):
     interview_id: str
+    access_code: Optional[str] = None
 
 
 class InterviewDetailsResponse(BaseModel):
@@ -112,3 +120,19 @@ class JoinInterviewResponse(BaseModel):
     candidate_name: str
     candidate_email: str
 
+
+class TelemetryEventSchema(BaseModel):
+    event_type: str = Field(..., description="e.g. NO_FACE_IN_FRAME, MULTIPLE_FACES_DETECTED, OFF_SCREEN_GAZE, HEAD_DOWN")
+    severity: str = Field(default="low", description="'low', 'medium', or 'critical'")
+    duration_seconds: float = Field(default=0.0)
+    timestamp: Optional[str] = None
+    metadata: Optional[Dict] = None
+
+
+class TelemetryBatchRequest(BaseModel):
+    events: List[TelemetryEventSchema]
+
+
+class TelemetryBatchResponse(BaseModel):
+    status: str = "ok"
+    events_recorded: int
