@@ -167,7 +167,7 @@ The `SEB_CONFIG_KEY` is a cryptographic SHA-256 hash generated from the configur
 ### 1. Launch the Backend Server
 From the project root:
 ```bash
-python backend/main.py
+python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 *Backend will start at **http://localhost:8000***
 - **API Health:** `GET http://localhost:8000/`
