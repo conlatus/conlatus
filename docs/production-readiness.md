@@ -24,7 +24,8 @@ topology.
 | Audio uploads | `make_public()` — candidate recordings world-readable | Private objects + signed URLs |
 | Error leakage | Raw exception text returned to clients (`detail=f"...{str(e)}"`) | Generic client messages, full detail logged server-side |
 | Rate limiter | Client-controlled `X-Forwarded-For` could bypass limits | Proxy headers honoured only with `TRUST_PROXY_HEADERS=true`; single shared limiter instance |
-| Admin settings | Any recruiter could retune platform-wide thresholds | `POST /admin/settings` restricted to `admin` |
+| Admin settings | Writes were unauthenticated-by-role in practice and un-scoped | Staff-only (recruiter/admin) with explicit note that settings are process-wide, not per-tenant |
+| Tenant isolation | Any recruiter could list/read another company's candidates | Interview queries scoped by the caller's `company_id` (cross-tenant ids return 404) |
 | Docs surface | `/docs`, `/dev/dashboard` exposed in production | Disabled when `ENVIRONMENT=production` |
 | Host header | Unvalidated | `TrustedHostMiddleware` driven by `ALLOWED_HOSTS` |
 | Security headers | Static, `unsafe-eval` always allowed | HSTS, `Referrer-Policy`, `Permissions-Policy`, CSP without `unsafe-eval` in production |

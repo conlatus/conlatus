@@ -108,6 +108,9 @@ function CandidatePortalContent({ propCode }: { propCode?: string }) {
     try {
       const res = await fetch(apiUrl("/interview/join"), {
         method: "POST",
+        // Browser-style flow: the candidate cookie set by /join authorizes
+        // subsequent interview calls even if localStorage is unavailable.
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           interview_code: code.trim(),

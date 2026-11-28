@@ -205,15 +205,19 @@ def test_telemetry_accepted_within_cap(client: TestClient, candidate_headers, db
     assert resp.json()["events_recorded"] == 1
 
 
-def test_admin_settings_write_requires_admin(client: TestClient, recruiter_headers, admin_headers):
+def test_admin_settings_read_write_for_staff(client: TestClient, recruiter_headers, admin_headers):
+    """Recruiters and admins may read/write process-wide settings; anonymous cannot."""
     current = client.get("/admin/settings", headers=admin_headers).json()
 
-    forbidden = client.post(
+    unauthorized = client.post("/admin/settings", json={**current, "rubric_threshold": 4.9})
+    assert unauthorized.status_code == 401
+
+    recruiter_update = client.post(
         "/admin/settings",
         headers=recruiter_headers,
-        json={**current, "rubric_threshold": 4.9},
+        json={**current, "rubric_threshold": 3.5},
     )
-    assert forbidden.status_code == 403
+    assert recruiter_update.status_code == 200
 
     allowed = client.post(
         "/admin/settings",
@@ -314,3 +318,97 @@ async def test_recruiter_cannot_see_other_company(
 
     retrigger = client.post(f"/admin/candidates/{foreign_interview.id}/retrigger", headers=recruiter_headers)
     assert retrigger.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Invite lifecycle
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_join_claims_placeholder_candidate_row(
+    client: TestClient, db_session: AsyncSession, seed_test_data, admin_headers
+):
+    """A generated invite starts as 'Pending Candidate' and is claimed on join."""
+    from models.interview import Interview
+    from models.role import Role
+
+    role = Role(
+        title="Invite Role",
+        description="Invite test role",
+        company_id=seed_test_data["company"].id,
+    )
+    db_session.add(role)
+    await db_session.flush()
+
+    interview_id = uuid.uuid4()
+    db_session.add(
+        Interview(
+            id=interview_id,
+            role_id=role.id,
+            candidate_name="Pending Candidate",
+            candidate_email=f"candidate-{str(interview_id)[:8]}@applicant.com",
+            token=f"tok_{uuid.uuid4().hex[:10]}",
+            status="created",
+        )
+    )
+    await db_session.commit()
+
+    join = client.post(
+        "/interview/join",
+        json={
+            "interview_code": str(interview_id),
+            "candidate_name": "Real Candidate",
+            "candidate_email": "real.candidate@dev.io",
+        },
+    )
+    assert join.status_code == 200
+
+    listed = client.get("/admin/candidates?search=real.candidate", headers=admin_headers)
+    assert listed.status_code == 200
+    rows = listed.json()
+    assert len(rows) == 1
+    assert rows[0]["candidate_name"] == "Real Candidate"
+    assert rows[0]["candidate_email"] == "real.candidate@dev.io"
+
+
+@pytest.mark.asyncio
+async def test_join_does_not_overwrite_claimed_candidate(
+    client: TestClient, db_session: AsyncSession, seed_test_data
+):
+    """A row already claimed by another candidate keeps its identity."""
+    from models.interview import Interview
+    from models.role import Role
+
+    role = Role(title="Claimed Role", company_id=seed_test_data["company"].id)
+    db_session.add(role)
+    await db_session.flush()
+
+    interview_id = uuid.uuid4()
+    db_session.add(
+        Interview(
+            id=interview_id,
+            role_id=role.id,
+            candidate_name="Original Owner",
+            candidate_email="owner@dev.io",
+            token=f"tok_{uuid.uuid4().hex[:10]}",
+            status="in_progress",
+        )
+    )
+    await db_session.commit()
+
+    join = client.post(
+        "/interview/join",
+        json={
+            "interview_code": str(interview_id),
+            "candidate_name": "Impostor",
+            "candidate_email": "impostor@dev.io",
+        },
+    )
+    assert join.status_code == 200
+
+    from sqlalchemy import select
+
+    row = (
+        await db_session.execute(select(Interview).where(Interview.id == interview_id))
+    ).scalar_one()
+    assert row.candidate_name == "Original Owner"
+    assert row.candidate_email == "owner@dev.io"

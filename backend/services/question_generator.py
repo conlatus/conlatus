@@ -11,6 +11,7 @@ except ImportError:
 
 from schemas.question_generation import TopicGenerationRequest, CurriculumPlanSchema
 from services.web_research import web_researcher
+from core.config import settings
 from core.llm import LLMMissingApiKeyError, LLMAuthenticationError, LLMRateLimitError, LLMAPIError
 
 logger = logging.getLogger(__name__)
@@ -29,13 +30,77 @@ class QuestionGenerator:
     def __init__(self, api_key: Optional[str] = None):
         self.api_key = api_key or os.environ.get("GROQ_API_KEY")
         self.client = None
-        if self.api_key:
+        # TESTING=true makes every AI-backed capability deterministic and offline
+        # (LLM evaluation, Whisper STT, and now question synthesis) so the demo
+        # and test suite never depend on network access or a live API key.
+        self.offline = os.environ.get("TESTING", "").lower() == "true"
+        if self.api_key and not self.offline:
             try:
-                self.client = Groq(api_key=self.api_key)
+                self.client = Groq(
+                    api_key=self.api_key,
+                    timeout=settings.GROQ_TIMEOUT_SECONDS,
+                    max_retries=settings.GROQ_MAX_RETRIES,
+                )
             except Exception as e:
                 logger.error(f"Failed to initialize Groq client in QuestionGenerator: {e}")
 
+    def _generate_offline_curriculum(self, request: TopicGenerationRequest) -> CurriculumPlanSchema:
+        """Deterministic, dependency-free curriculum used for demos and tests."""
+        topics = [t.strip() for t in (request.topics or []) if str(t).strip()]
+        if not topics:
+            topics = ["Core Fundamentals"]
+
+        templates = [
+            ("What is {topic}?", "understand {topic} at a conceptual level"),
+            ("Give one example of {topic}.", "name a concrete example of {topic}"),
+            ("When would you use {topic}?", "recognise a practical use case for {topic}"),
+            ("What is a common mistake with {topic}?", "identify a common pitfall in {topic}"),
+        ]
+
+        questions = []
+        idx = 0
+        for round_topic in topics:
+            for template, signal in templates:
+                if len(questions) >= 4:
+                    break
+                idx += 1
+                questions.append(
+                    {
+                        "id": f"q{idx}",
+                        "text": template.format(topic=round_topic),
+                        "competency_tag": round_topic[:80],
+                        "difficulty": 1,
+                        "expected_signals": (
+                            f"Candidate can answer concisely (a single word or short phrase is valid) and can {signal}. "
+                            "Concise or one-word answers are completely acceptable."
+                        ),
+                        "rubric_criteria": {
+                            "technical_depth": {
+                                "weight": 0.5,
+                                "scale": 5,
+                                "description": f"Understanding of {round_topic}.",
+                            },
+                            "communication": {
+                                "weight": 0.5,
+                                "scale": 5,
+                                "description": "Clear, concise explanation.",
+                            },
+                        },
+                        "notes": "Offline demo question; single-word answers are valid.",
+                    }
+                )
+
+        logger.info(
+            "Generated %s offline questions for role '%s' (TESTING=true)",
+            len(questions),
+            request.role_title,
+        )
+        return CurriculumPlanSchema(questions=questions)
+
     def generate_curriculum(self, request: TopicGenerationRequest) -> CurriculumPlanSchema:
+        if self.offline:
+            return self._generate_offline_curriculum(request)
+
         if not self.api_key or not self.client:
             raise LLMMissingApiKeyError("GROQ_API_KEY is missing or invalid.")
 

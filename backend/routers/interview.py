@@ -91,20 +91,44 @@ HTTP_413_CONTENT_TOO_LARGE = getattr(
 router = APIRouter(prefix="/interview", tags=["interview"])
 
 
+def _is_placeholder_candidate(name: Optional[str], email: Optional[str]) -> bool:
+    """True when the DB row still holds the auto-generated invite placeholders."""
+    name_norm = (name or "").strip().lower()
+    email_norm = (email or "").strip().lower()
+    return name_norm in ("", "pending candidate") or email_norm.startswith("candidate-")
+
+
+async def _load_interview_record(code: str, db: AsyncSession) -> Optional[Interview]:
+    """Fetch an Interview row by UUID or candidate token (role/company eager-loaded)."""
+    query = select(Interview).options(selectinload(Interview.role).selectinload(Role.company))
+    try:
+        stmt = query.where(Interview.id == uuid.UUID(str(code)))
+    except ValueError:
+        stmt = query.where(Interview.token == str(code))
+
+    res = await db.execute(stmt)
+    return res.scalar_one_or_none()
+
+
 async def _resolve_interview_metadata(code: str, db: AsyncSession) -> Optional[dict]:
     """Helper to find interview config in memory store or database."""
     clean_code = code.strip()
 
-    # 1. Check in-memory store
+    # 1. Check in-memory store (cache hit still resolves the DB row when the
+    #    invite was persisted, so joining can fill in candidate details).
     config = interview_store.get_interview(clean_code)
     if config:
-        return {
+        meta = {
             "id": config.id,
             "role_title": config.role_title,
             "company_name": config.company_name,
             "duration_minutes": config.duration_minutes,
             "config": config,
         }
+        db_record = await _load_interview_record(config.id, db)
+        if db_record is not None:
+            meta["db_record"] = db_record
+        return meta
 
     # 2. Check DEMO code
     if clean_code.lower() in ("demo", "demo-interview"):
@@ -129,15 +153,7 @@ async def _resolve_interview_metadata(code: str, db: AsyncSession) -> Optional[d
 
     # 3. Check database
     try:
-        query = select(Interview).options(selectinload(Interview.role).selectinload(Role.company))
-        try:
-            target_uuid = uuid.UUID(clean_code)
-            stmt = query.where(Interview.id == target_uuid)
-        except ValueError:
-            stmt = query.where(Interview.token == clean_code)
-
-        res = await db.execute(stmt)
-        interview_record = res.scalar_one_or_none()
+        interview_record = await _load_interview_record(clean_code, db)
 
         if interview_record:
             role_title = interview_record.role.title if interview_record.role else "Software Engineer"
@@ -209,17 +225,28 @@ async def join_interview(
     interview_id = meta["id"]
     token = create_interview_token(interview_id=interview_id, candidate_email=req_data.candidate_email)
 
-    # If linked to a DB record, update candidate details
-    if "db_record" in meta and meta["db_record"]:
+    # Link the candidate to their DB row. Placeholder invite rows
+    # ("Pending Candidate" + generated email) are claimed by whoever joins first;
+    # a row already claimed by a different candidate is left untouched.
+    db_record = meta.get("db_record")
+    if db_record is not None:
         try:
-            db_record = meta["db_record"]
-            db_record.candidate_name = req_data.candidate_name.strip()
-            db_record.candidate_email = req_data.candidate_email.strip()
-            if db_record.status == "created":
+            name = (req_data.candidate_name or "").strip()
+            email = (req_data.candidate_email or "").strip().lower()
+            same_candidate = (db_record.candidate_email or "").strip().lower() == email
+
+            if same_candidate or _is_placeholder_candidate(
+                db_record.candidate_name, db_record.candidate_email
+            ):
+                db_record.candidate_name = name or db_record.candidate_name
+                db_record.candidate_email = email or db_record.candidate_email
+
+            if db_record.status in ("created", None, ""):
                 db_record.status = "in_progress"
-            await db.commit()
+            await db.flush()
         except Exception as e:
-            logger.warning(f"Failed to update candidate DB info on join: {e}")
+            await db.rollback()
+            logger.warning("Failed to update candidate DB info on join: %s", e)
 
     # Candidate token is HttpOnly: it is only ever read by the browser to
     # authorize XHR uploads, never by page JavaScript.

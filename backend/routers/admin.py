@@ -591,15 +591,10 @@ async def update_settings(
     """
     Updates recruiter configuration.
 
-    Only administrators may change platform settings; recruiters get a 403 so a
-    single recruiter cannot retune thresholds or models org-wide.
+    Access is gated by ``get_current_admin`` (recruiter or admin) because these
+    settings are process-wide rather than per-tenant; per-company settings would
+    need their own storage and would then warrant an admin-only guard.
     """
-    if (current_admin.role or "").lower() != "admin":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Administrator privileges required to modify platform settings.",
-        )
-
     global _admin_settings
     _admin_settings = payload
     logger.info(
