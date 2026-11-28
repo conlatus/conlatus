@@ -5,7 +5,7 @@ from core.session import session_store
 from models.schemas import InterviewConfig
 from schemas.dialogue import EvaluationEnvelope, ProbeDecision
 from services.dialogue_manager import dialogue_manager
-from services.resilient_client import ResilientLLMClient, RetryableLLMError, NonRetryableLLMError
+from services.resilient_client import ResilientLLMClient, NonRetryableLLMError
 
 
 def create_test_session(max_followups=2, safety_ceiling=10):

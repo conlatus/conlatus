@@ -1,0 +1,75 @@
+# ---------------------------------------------------------------------------
+# Conlatus — local production-like stack
+#
+#   docker compose up --build
+#
+# The API depends on Postgres (healthcheck gated) and the web app waits for the
+# API. Secrets come from `.env` (see .env.example) — never bake them into images.
+# ---------------------------------------------------------------------------
+name: conlatus
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-conlatus}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-conlatus}
+      POSTGRES_DB: ${POSTGRES_DB:-conlatus}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-conlatus} -d ${POSTGRES_DB:-conlatus}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    ports:
+      - "5432:5432"
+
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      ENVIRONMENT: production
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-conlatus}:${POSTGRES_PASSWORD:-conlatus}@db:5432/${POSTGRES_DB:-conlatus}
+      DB_AUTO_CREATE_TABLES: "false"
+      ALLOWED_HOSTS: "*"
+    # Apply versioned schema migrations before serving traffic.
+    command: >
+      sh -c "alembic upgrade head &&
+             uvicorn main:app --host 0.0.0.0 --port 8000 --workers 1
+             --proxy-headers --forwarded-allow-ips='*' --no-server-header"
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  web:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    ports:
+      - "3000:3000"
+
+volumes:
+  pgdata:

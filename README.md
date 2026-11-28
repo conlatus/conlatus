@@ -19,8 +19,11 @@ A production-grade, full-stack AI technical interview platform featuring dynamic
 ## Quickstart
 
 ### Prerequisites
-- **Node.js**: `v18+` and **npm**: `v9+` (or **pnpm**: `v8+`)
-- **Python**: `3.10+` with pip
+- **Node.js**: `v20+` and **npm**: `v10+`
+- **Python**: `3.11+` with pip
+
+> Dependency management is **npm only** (`package-lock.json` at the root and in
+> `frontend/`). Keep a single lockfile ecosystem so `npm ci` is reproducible.
 - **Groq API Key**: Set `GROQ_API_KEY` in `backend/.env` (obtainable at [console.groq.com](https://console.groq.com))
 
 ---
@@ -31,11 +34,13 @@ Install Node.js dependencies from the repository root:
 ```bash
 npm install
 ```
-*(If you prefer pnpm, run `pnpm install`)*
 
-Install Python backend dependencies:
+Install Python backend dependencies (create a virtualenv first):
 ```bash
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r backend/requirements.txt
+pip install -r backend/requirements-dev.txt   # tests + linters
 ```
 
 Configure your environment variables:
@@ -70,7 +75,7 @@ From the repository root:
 ```bash
 npm run frontend
 ```
-*(Or with pnpm: `pnpm frontend`)*
+
 
 - **Candidate Room:** [http://localhost:3000/](http://localhost:3000/)
 - **Admin Dashboard Overview:** [http://localhost:3000/admin](http://localhost:3000/admin)
@@ -80,9 +85,28 @@ npm run frontend
 
 ---
 
+## Production Deployment
+
+Speed-run (production-like stack with PostgreSQL):
+
+```bash
+cp .env.example .env      # fill in GROQ_API_KEY + a strong JWT_SECRET_KEY
+docker compose up --build
+```
+
+- API health/readiness: `/health`, `/readyz` (liveness: `/livez`)
+- Containers: `backend/Dockerfile` (multi-stage, non-root), `frontend/Dockerfile` (standalone output)
+- Schema changes: `alembic upgrade head` (run automatically by compose)
+
+**Read [`docs/production-readiness.md`](docs/production-readiness.md) before deploying.**
+It covers the security model, the single-worker session-state constraint, the
+scaling path, and the full deployment checklist.
+
+---
+
 ## Testing & Quality Assurance
 
-- **Run Modular Test Suite (55 automated tests):**
+- **Run Modular Test Suite (73 automated tests):**
   ```bash
   npm run test:backend
   ```
@@ -94,7 +118,7 @@ npm run frontend
   ```
   *(Or with pnpm: `pnpm build:frontend`)*
 
-- **Lint Frontend:**
+- **Lint everything (frontend ESLint + backend Ruff):**
   ```bash
-  npm run lint:frontend
+  npm run lint
   ```

@@ -1,4 +1,3 @@
-import pytest
 try:
     from services.rubric_scoring import calculate_verdict
 except ImportError:

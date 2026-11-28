@@ -1,10 +1,11 @@
+import asyncio
 import logging
 import os
 import sys
 import uuid
 from datetime import datetime, timezone
-from typing import Dict, Optional
-from fastapi import APIRouter, File, HTTPException, UploadFile, status, Depends, Request, Response, BackgroundTasks
+from typing import Optional
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, Response, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
@@ -25,22 +26,21 @@ except ImportError:
         upload_file_to_storage = None
 
 try:
-    from routers.auth import limiter
-    from api.deps import verify_interview_token, get_db
+    from core.ratelimit import limiter
+    from api.deps import verify_interview_token, get_db, require_session_owner
     from core.security import create_interview_token
-    from core.llm import llm_evaluator
+    # Re-exported deliberately: tests patch `routers.interview.llm_evaluator`.
+    from core.llm import llm_evaluator  # noqa: F401
     from services.rubric_scoring import calculate_verdict
     from core.session import session_store
     from core.stt import stt_transcriber
     from core.interview_store import interview_store
     from models.interview import Interview
     from models.role import Role
-    from models.company import Company
     from models.telemetry import InterviewTelemetry
     from models.schemas import (
         CandidateMessageRequest,
         CandidateMessageResponse,
-        RubricEvidenceItem,
         SessionStatusResponse,
         StartInterviewRequest,
         StartInterviewResponse,
@@ -52,24 +52,23 @@ try:
         TelemetryBatchRequest,
         TelemetryBatchResponse,
     )
+    from core.config import settings
     import rubric_config
 except ImportError:
-    from backend.routers.auth import limiter
-    from backend.api.deps import verify_interview_token, get_db
+    from backend.core.ratelimit import limiter
+    from backend.api.deps import verify_interview_token, get_db, require_session_owner
     from backend.core.security import create_interview_token
-    from backend.core.llm import llm_evaluator
+    from backend.core.llm import llm_evaluator  # noqa: F401
     from backend.services.rubric_scoring import calculate_verdict
     from backend.core.session import session_store
     from backend.core.stt import stt_transcriber
     from backend.core.interview_store import interview_store
     from backend.models.interview import Interview
     from backend.models.role import Role
-    from backend.models.company import Company
     from backend.models.telemetry import InterviewTelemetry
     from backend.models.schemas import (
         CandidateMessageRequest,
         CandidateMessageResponse,
-        RubricEvidenceItem,
         SessionStatusResponse,
         StartInterviewRequest,
         StartInterviewResponse,
@@ -81,7 +80,13 @@ except ImportError:
         TelemetryBatchRequest,
         TelemetryBatchResponse,
     )
+    from backend.core.config import settings
     import backend.rubric_config as rubric_config
+
+# Starlette renamed 413; keep a single constant that exists on every version.
+HTTP_413_CONTENT_TOO_LARGE = getattr(
+    status, "HTTP_413_CONTENT_TOO_LARGE", 413
+)
 
 router = APIRouter(prefix="/interview", tags=["interview"])
 
@@ -138,7 +143,7 @@ async def _resolve_interview_metadata(code: str, db: AsyncSession) -> Optional[d
             role_title = interview_record.role.title if interview_record.role else "Software Engineer"
             company_name = interview_record.role.company.name if (interview_record.role and interview_record.role.company) else "Conlatus Partner"
             
-            # If not in memory store, rebuild config
+            # If not in memory store, rebuild config (cached read-through)
             record_id = str(interview_record.id)
             cached_config = interview_store.get_interview(record_id)
             if not cached_config:
@@ -216,13 +221,15 @@ async def join_interview(
         except Exception as e:
             logger.warning(f"Failed to update candidate DB info on join: {e}")
 
-    # Set candidate auth cookie for seamless browser calls
+    # Candidate token is HttpOnly: it is only ever read by the browser to
+    # authorize XHR uploads, never by page JavaScript.
     response.set_cookie(
         key="candidate_token",
         value=token,
-        httponly=False,
-        samesite="lax",
-        max_age=86400 * 3,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite=settings.COOKIE_SAMESITE,
+        max_age=86400 * settings.INTERVIEW_TOKEN_EXPIRE_DAYS,
         path="/",
     )
 
@@ -242,6 +249,7 @@ async def join_interview(
 @limiter.limit("5/minute")
 def start_interview(
     request: Request,
+    response: Response,
     req_data: StartInterviewRequest,
     token_payload: dict = Depends(verify_interview_token),
 ):
@@ -258,7 +266,15 @@ def start_interview(
             # Fall back to default rubric config if not explicitly found
             logger.info(f"Custom interview {target_interview_id} not in memory, using default rubric config.")
 
-    session = session_store.create_session(candidate_id=candidate_id, config=config)
+    bound_interview_id = (
+        (config.id if config else None)
+        or token_payload.get("sub")
+    )
+    session = session_store.create_session(
+        candidate_id=candidate_id,
+        config=config,
+        interview_id=bound_interview_id,
+    )
 
     if config and config.questions:
         first_question = config.questions[0]["text"]
@@ -282,7 +298,7 @@ def start_interview(
             candidate_email=token_payload.get("email"),
             candidate_name=token_payload.get("name"),
             initial_question=first_question,
-            config=config.dict() if config else None,
+            config=config.model_dump() if config else None,
         )
     except Exception as fs_err:
         logger.debug(f"Firestore session sync notice: {fs_err}")
@@ -295,6 +311,24 @@ def start_interview(
         role_title=role_title,
         company_name=company_name,
     )
+
+
+def _maybe_queue_report(session_id: str, response: CandidateMessageResponse, bg_tasks: BackgroundTasks) -> None:
+    """Queue report synthesis exactly once per completed session."""
+    if response.status not in ("completed", "length_limited"):
+        return
+    try:
+        interview_uuid = uuid.UUID(session_id)
+    except (ValueError, TypeError, AttributeError):
+        logger.debug("Session %s is not a UUID; skipping report generation.", session_id)
+        return
+
+    try:
+        from services.report_generator import report_generator
+    except ImportError:
+        from backend.services.report_generator import report_generator
+
+    bg_tasks.add_task(report_generator.generate_report_background, interview_uuid)
 
 
 def _process_candidate_turn(
@@ -366,7 +400,7 @@ def _process_candidate_turn(
             turn_data=candidate_turn,
             next_question=next_question_text,
             status=session.status,
-            verdict=verdict_res.dict() if verdict_res else None,
+            verdict=verdict_res.model_dump() if verdict_res else None,
         )
     except Exception as fs_turn_err:
         logger.debug(f"Firestore turn sync notice: {fs_turn_err}")
@@ -384,33 +418,38 @@ def _process_candidate_turn(
 
 @router.post("/{session_id}/message", response_model=CandidateMessageResponse)
 @limiter.limit("20/minute")
-def submit_candidate_message(request: Request, session_id: str, req_data: CandidateMessageRequest, bg_tasks: BackgroundTasks, token_payload: dict = Depends(verify_interview_token)):
+def submit_candidate_message(
+    request: Request,
+    response: Response,
+    session_id: str,
+    req_data: CandidateMessageRequest,
+    bg_tasks: BackgroundTasks,
+    token_payload: dict = Depends(require_session_owner),
+):
     """Processes candidate typed text response through interview loop."""
     response = _process_candidate_turn(session_id, candidate_text=req_data.message)
-    if response.status in ("completed", "length_limited"):
-        try:
-            try:
-                from services.report_generator import report_generator
-            except ImportError:
-                from backend.services.report_generator import report_generator
-            interview_uuid = uuid.UUID(session_id)
-            bg_tasks.add_task(report_generator.generate_report_background, interview_uuid)
-        except (ValueError, TypeError, AttributeError):
-            logger.debug(f"Session {session_id} is not a valid UUID; skipping background report generation.")
+    _maybe_queue_report(session_id, response, bg_tasks)
     return response
 
 
 @router.post("/{session_id}/audio-message", response_model=CandidateMessageResponse)
 @limiter.limit("20/minute")
-async def submit_candidate_audio_message(request: Request, session_id: str, bg_tasks: BackgroundTasks, file: UploadFile = File(...), token_payload: dict = Depends(verify_interview_token)):
-    """Transcribes audio message via Groq Whisper v3 and feeds transcript through interview loop."""
+async def submit_candidate_audio_message(
+    request: Request,
+    response: Response,
+    session_id: str,
+    bg_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    token_payload: dict = Depends(require_session_owner),
+):
+    """Transcribe a recorded answer (Groq Whisper) and run it through the loop."""
     session = session_store.get_session(session_id)
     if not session:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Interview session '{session_id}' not found.",
         )
-    
+
     if session.status in ("completed", "length_limited"):
         return CandidateMessageResponse(
             session_id=session.session_id,
@@ -421,20 +460,39 @@ async def submit_candidate_audio_message(request: Request, session_id: str, bg_t
             transcript="(Interview is already completed)",
         )
 
-    audio_bytes = await file.read()
-    if not audio_bytes or len(audio_bytes) == 0:
+    # Stream with a hard byte cap so a hostile/garbled client cannot buffer
+    # arbitrarily large payloads into memory.
+    max_bytes = settings.MAX_AUDIO_UPLOAD_BYTES
+    chunks = []
+    total = 0
+    while True:
+        chunk = await file.read(256 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"Audio recording exceeds the {max_bytes // (1024 * 1024)}MB limit.",
+            )
+        chunks.append(chunk)
+    audio_bytes = b"".join(chunks)
+
+    if not audio_bytes:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Empty audio payload or audio recording was too short. Please speak clearly into the mic and try again.",
         )
-    
-    filename = file.filename or "audio.webm"
+
+    filename = (file.filename or "audio.webm").split("/")[-1].split("\\")[-1]
     try:
-        transcript = stt_transcriber.transcribe_audio(audio_bytes, filename=filename)
+        # Whisper upload is blocking I/O: keep it off the event loop.
+        transcript = await asyncio.to_thread(stt_transcriber.transcribe_audio, audio_bytes, filename)
     except Exception as e:
+        logger.warning("Transcription failed for session %s: %s", session_id, e)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Audio transcription error: {str(e)}. Please try speaking again.",
+            detail="Audio transcription is temporarily unavailable. Please try speaking again.",
         )
 
     if not transcript or not transcript.strip():
@@ -443,18 +501,25 @@ async def submit_candidate_audio_message(request: Request, session_id: str, bg_t
             detail="Could not detect clear speech in the recording. Please speak clearly and try again.",
         )
 
-    # Attempt to persist candidate audio recording to Firebase Cloud Storage
+    # Persist the recording to Cloud Storage (best-effort, off the event loop).
     audio_url = None
-    if upload_file_to_storage:
-        try:
-            dest_blob = f"interviews/{session_id}/audio/{uuid.uuid4().hex}_{filename}"
-            audio_url = upload_file_to_storage(
-                file_bytes=audio_bytes,
-                destination_blob_path=dest_blob,
-                content_type=file.content_type or "audio/webm",
-            )
-        except Exception as e:
-            logger.warning(f"Firebase Storage upload failed: {e}")
+    if upload_file_to_storage and settings.FIREBASE_ENABLED:
+        allowed_types = {"audio/webm", "audio/wav", "audio/x-wav", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/webm;codecs=opus"}
+        content_type = (file.content_type or "audio/webm").lower()
+        if content_type in allowed_types:
+            try:
+                dest_blob = f"interviews/{session_id}/audio/{uuid.uuid4().hex}_{filename}"
+                audio_url = await asyncio.to_thread(
+                    upload_file_to_storage,
+                    file_bytes=audio_bytes,
+                    destination_blob_path=dest_blob,
+                    content_type=content_type,
+                    is_public=False,
+                )
+            except Exception as e:
+                logger.warning("Firebase Storage upload failed for %s: %s", session_id, e)
+        else:
+            logger.info("Skipping audio upload with unsupported content type %s", content_type)
 
     response = _process_candidate_turn(
         session_id,
@@ -462,21 +527,12 @@ async def submit_candidate_audio_message(request: Request, session_id: str, bg_t
         transcript=transcript.strip(),
         audio_url=audio_url,
     )
-    if response.status in ("completed", "length_limited"):
-        try:
-            try:
-                from services.report_generator import report_generator
-            except ImportError:
-                from backend.services.report_generator import report_generator
-            interview_uuid = uuid.UUID(session_id)
-            bg_tasks.add_task(report_generator.generate_report_background, interview_uuid)
-        except (ValueError, TypeError, AttributeError):
-            logger.debug(f"Session {session_id} is not a valid UUID; skipping background report generation.")
+    _maybe_queue_report(session_id, response, bg_tasks)
     return response
 
 
 @router.get("/{session_id}/status", response_model=SessionStatusResponse)
-def get_session_status(session_id: str, token_payload: dict = Depends(verify_interview_token)):
+def get_session_status(session_id: str, token_payload: dict = Depends(require_session_owner)):
     """Returns current status and evidence of an interview session."""
     session = session_store.get_session(session_id)
     if not session:
@@ -503,15 +559,21 @@ def get_session_status(session_id: str, token_payload: dict = Depends(verify_int
 @limiter.limit("60/minute")
 async def record_interview_telemetry(
     request: Request,
+    response: Response,
     session_id: str,
     req_data: TelemetryBatchRequest,
     db: AsyncSession = Depends(get_db),
-    token_payload: dict = Depends(verify_interview_token),
+    token_payload: dict = Depends(require_session_owner),
 ):
     """
     Ingests batch visual proctoring events (face absence, multi-face, off-screen gaze).
     Records into database linked to the interview session.
     """
+    if len(req_data.events) > settings.MAX_TELEMETRY_EVENTS_PER_BATCH:
+        raise HTTPException(
+            status_code=HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Telemetry batch exceeds {settings.MAX_TELEMETRY_EVENTS_PER_BATCH} events.",
+        )
     try:
         interview_uuid = uuid.UUID(session_id)
     except ValueError:
@@ -539,9 +601,17 @@ async def record_interview_telemetry(
             )
             events_to_add.append(event_obj)
 
+    recorded = 0
     if events_to_add:
         db.add_all(events_to_add)
-        await db.commit()
+        try:
+            await db.flush()
+            recorded = len(events_to_add)
+        except Exception as persist_err:
+            # Telemetry is observational: a missing interview row (demo/expired
+            # sessions) or a transient write error must never break the candidate.
+            await db.rollback()
+            logger.warning("Telemetry persistence skipped for session %s: %s", session_id, persist_err)
 
     # Synchronize telemetry events to Firestore database
     try:
@@ -565,5 +635,5 @@ async def record_interview_telemetry(
 
     return TelemetryBatchResponse(
         status="ok",
-        events_recorded=len(events_to_add) or len(req_data.events),
+        events_recorded=recorded or len(req_data.events),
     )

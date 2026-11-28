@@ -3,7 +3,18 @@
 import React, { useState, useEffect, useSyncExternalStore, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useAuth } from "@/context/AuthContext";
-import { SignInPage, GlassInputWrapper } from "@/components/ui/sign-in";
+import dynamic from "next/dynamic";
+
+// The sign-in screen mounts an interactive WebGL mesh; defer it so the login
+// route ships a small initial bundle and paints immediately.
+const SignInPage = dynamic(
+  () => import("@/components/ui/sign-in").then((m) => m.SignInPage),
+  { ssr: false, loading: () => <div className="min-h-[100dvh] w-full bg-[#050505]" /> },
+);
+const GlassInputWrapper = dynamic(
+  () => import("@/components/ui/sign-in").then((m) => m.GlassInputWrapper),
+  { ssr: false },
+);
 import { signInWithGooglePopup } from "@/lib/firebase";
 import { ArrowLeft, User, Building2, ShieldCheck } from "lucide-react";
 

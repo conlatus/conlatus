@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, useCallback } from "react";
 import { FaceLandmarker, FilesetResolver } from "@mediapipe/tasks-vision";
+import { API_BASE_URL as DEFAULT_API_BASE_URL } from "@/lib/config";
 
 // Suppress normal TensorFlow Lite / MediaPipe C++ stderr INFO logs from triggering Next.js error overlay
 if (typeof window !== "undefined" && !(window as any).__mediapipe_log_intercepted) {
@@ -222,7 +223,7 @@ export function useVisualProctoring({
   sessionId,
   token,
   isEnabled,
-  apiBaseUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000",
+  apiBaseUrl = DEFAULT_API_BASE_URL,
 }: UseVisualProctoringProps) {
   const [proctoringState, setProctoringState] = useState<ProctoringState>({
     status: "focused",
@@ -358,8 +359,9 @@ export function useVisualProctoring({
           "";
       }
 
-      await fetch(`${apiBaseUrl}/api/v1/interview/${sessionId}/telemetry`, {
+      await fetch(`${apiBaseUrl}/interview/${sessionId}/telemetry`, {
         method: "POST",
+        credentials: "include",
         headers: {
           "Content-Type": "application/json",
           ...(activeToken ? { Authorization: `Bearer ${activeToken}` } : {}),

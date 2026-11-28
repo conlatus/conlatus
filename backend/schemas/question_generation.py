@@ -3,10 +3,13 @@ from pydantic import BaseModel, Field
 
 
 class TopicGenerationRequest(BaseModel):
-    role_title: str = Field(..., example="Senior Distributed Systems Engineer")
-    topics: List[str] = Field(..., example=["Kafka partition rebalancing", "Raft consensus"])
-    seniority_level: str = Field(..., example="Senior")
-    job_description: Optional[str] = Field(None, example="We are looking for someone to scale our data pipeline...")
+    role_title: str = Field(..., json_schema_extra={"example": "Senior Distributed Systems Engineer"})
+    topics: List[str] = Field(..., json_schema_extra={"example": ["Kafka partition rebalancing", "Raft consensus"]})
+    seniority_level: str = Field(..., json_schema_extra={"example": "Senior"})
+    job_description: Optional[str] = Field(
+        None,
+        json_schema_extra={"example": "We are looking for someone to scale our data pipeline..."},
+    )
 
 
 class GeneratedQuestionSchema(BaseModel):

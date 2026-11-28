@@ -1,10 +1,18 @@
 import logging
-import asyncio
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 import uuid
 
+from core.config import settings
+
 logger = logging.getLogger(__name__)
+
+# Firestore mirroring is best-effort: a small, bounded executor keeps writes off
+# the request path without spawning a thread per turn (the previous behaviour,
+# which could exhaust resources under load). When the service is not configured
+# we short-circuit entirely so local/no-Firebase deployments stay quiet.
+_FIRESTORE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="firestore-mirror")
 
 try:
     from core.firebase import get_firestore_client, is_firestore_configured
@@ -12,8 +20,11 @@ except ImportError:
     try:
         from backend.core.firebase import get_firestore_client, is_firestore_configured
     except ImportError:
-        get_firestore_client = lambda: None
-        is_firestore_configured = lambda: False
+        def get_firestore_client():  # type: ignore[misc]
+            return None
+
+        def is_firestore_configured() -> bool:  # type: ignore[misc]
+            return False
 
 
 class FirestoreService:
@@ -123,21 +134,23 @@ class FirestoreService:
             doc_ref = self.db.collection(self.COLLECTION_INTERVIEWS).document(str(session_id))
             now_iso = datetime.now(timezone.utc).isoformat()
 
+            appended_turns = [turn_data]
+            if next_question:
+                appended_turns.append(
+                    {
+                        "role": "interviewer",
+                        "content": next_question,
+                        "timestamp": now_iso,
+                        "audio_url": None,
+                    }
+                )
+
             updates: Dict[str, Any] = {
                 "updated_at": now_iso,
-                "conversation_history": firestore.ArrayUnion([turn_data]),
+                "conversation_history": firestore.ArrayUnion(appended_turns),
             }
-
             if next_question:
-                interviewer_turn = {
-                    "role": "interviewer",
-                    "content": next_question,
-                    "timestamp": now_iso,
-                    "audio_url": None,
-                }
-                updates["conversation_history"] = firestore.ArrayUnion([turn_data, interviewer_turn])
                 updates["current_question"] = next_question
-
             if status:
                 updates["status"] = status
             if verdict:
@@ -309,38 +322,42 @@ class FirestoreService:
     # =========================================================================
     # Background Execution Wrappers
     # =========================================================================
+    def _is_active(self) -> bool:
+        return bool(settings.FIREBASE_ENABLED) and self.is_available()
+
+    def _submit(self, fn, *args, **kwargs) -> Optional[Future]:
+        # Skip work entirely when Firestore is not configured: avoids thread
+        # churn and pointless client initialization in local/no-Firebase runs.
+        if not self._is_active():
+            return None
+        try:
+            future = _FIRESTORE_EXECUTOR.submit(fn, *args, **kwargs)
+        except RuntimeError:  # interpreter shutting down
+            return None
+
+        def _log_failure(fut: Future) -> None:
+            exc = fut.exception()
+            if exc is not None:  # pragma: no cover - observed via logs only
+                logger.debug("[Firestore] Background sync failed: %s", exc)
+
+        future.add_done_callback(_log_failure)
+        return future
 
     def sync_session_bg(self, *args, **kwargs):
-        """Asynchronously syncs session without blocking callers."""
-        try:
-            loop = asyncio.get_running_loop()
-            loop.run_in_executor(None, lambda: self.sync_interview_session(*args, **kwargs))
-        except RuntimeError:
-            self.sync_interview_session(*args, **kwargs)
+        """Queue a session sync on the bounded worker pool."""
+        return self._submit(self.sync_interview_session, *args, **kwargs)
 
     def append_turn_bg(self, *args, **kwargs):
-        """Asynchronously appends conversation turn without blocking callers."""
-        try:
-            loop = asyncio.get_running_loop()
-            loop.run_in_executor(None, lambda: self.append_conversation_turn(*args, **kwargs))
-        except RuntimeError:
-            self.append_conversation_turn(*args, **kwargs)
+        """Queue a transcript append on the bounded worker pool."""
+        return self._submit(self.append_conversation_turn, *args, **kwargs)
 
     def record_telemetry_bg(self, *args, **kwargs):
-        """Asynchronously logs telemetry events without blocking callers."""
-        try:
-            loop = asyncio.get_running_loop()
-            loop.run_in_executor(None, lambda: self.record_telemetry_batch(*args, **kwargs))
-        except RuntimeError:
-            self.record_telemetry_batch(*args, **kwargs)
+        """Queue a telemetry batch write on the bounded worker pool."""
+        return self._submit(self.record_telemetry_batch, *args, **kwargs)
 
     def save_report_bg(self, *args, **kwargs):
-        """Asynchronously saves report without blocking callers."""
-        try:
-            loop = asyncio.get_running_loop()
-            loop.run_in_executor(None, lambda: self.save_evaluation_report(*args, **kwargs))
-        except RuntimeError:
-            self.save_evaluation_report(*args, **kwargs)
+        """Queue a report write on the bounded worker pool."""
+        return self._submit(self.save_evaluation_report, *args, **kwargs)
 
 
 firestore_service = FirestoreService()

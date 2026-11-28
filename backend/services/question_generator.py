@@ -11,7 +11,7 @@ except ImportError:
 
 from schemas.question_generation import TopicGenerationRequest, CurriculumPlanSchema
 from services.web_research import web_researcher
-from core.llm import LLMError, LLMMissingApiKeyError, LLMAuthenticationError, LLMRateLimitError, LLMAPIError
+from core.llm import LLMMissingApiKeyError, LLMAuthenticationError, LLMRateLimitError, LLMAPIError
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +39,22 @@ class QuestionGenerator:
         if not self.api_key or not self.client:
             raise LLMMissingApiKeyError("GROQ_API_KEY is missing or invalid.")
 
-        # Grounding context from contemporary technical trends
-        grounding_context = web_researcher.fetch_contemporary_scenarios(
-            request.role_title, request.topics
+        # Optional grounding context from contemporary technical trends. This is
+        # best-effort enrichment; a lookup failure must never fail generation.
+        try:
+            grounding_context = web_researcher.fetch_contemporary_scenarios(
+                request.role_title, request.topics
+            )
+        except Exception as research_err:
+            logger.debug("Web research unavailable, continuing without grounding: %s", research_err)
+            grounding_context = ""
+
+        # Inject the grounding context into the prompt (it was previously computed
+        # and silently discarded, so research never influenced generation).
+        grounding_section = (
+            f"\nIndustry Context (use only as background flavour, keep questions fundamental):\n{grounding_context}\n"
+            if grounding_context
+            else ""
         )
 
         num_questions = 4
@@ -49,6 +62,7 @@ class QuestionGenerator:
 
         system_prompt = f"""You are an encouraging, friendly technical interviewer and curriculum designer.
 Your task is to generate {num_questions} to 5 short, very easy introductory interview questions for a '{request.role_title}' role.
+{grounding_section}
 Seniority Level: {request.seniority_level}
 Topics to focus on: {topics_str}
 

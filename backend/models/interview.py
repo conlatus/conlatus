@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, List, Optional
-from sqlalchemy import ForeignKey, String, DateTime, UUID
+from sqlalchemy import ForeignKey, Index, String, DateTime, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from models.base import Base, TimestampMixin, UUIDMixin
@@ -19,6 +19,10 @@ class Interview(Base, UUIDMixin, TimestampMixin):
     Interview entity representing an interview instance, access tokens, and status lifecycle.
     """
     __tablename__ = "interviews"
+    __table_args__ = (
+        # Admin pipeline view: filter by lifecycle status, ordered by recency.
+        Index("ix_interviews_status_created_at", "status", "created_at"),
+    )
 
     role_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

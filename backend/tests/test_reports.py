@@ -1,15 +1,13 @@
 import uuid
 import pytest
-from unittest.mock import AsyncMock, patch, MagicMock
+from unittest.mock import patch, MagicMock
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.future import select
 
 from services.rubric_scoring import calculate_verdict
 from models.schemas import RubricEvidenceItem
 from models.interview import Interview
 from models.report import Report
-from models.transcript import Transcript
 from services.report_generator import ReportGenerator
 from core.session import session_store
 
@@ -80,7 +78,10 @@ async def test_report_generator_holistic_synthesis(db_session: AsyncSession, see
     session_store._sessions[str(inv_id)] = session
     session.add_turn(role="interviewer", content="How do you handle audio streaming?")
     session.add_turn(role="candidate", content="We use WebRTC data channels with Opus compression.")
-    session.verdict = MagicMock(dict=lambda: {"overall_score": 4.6, "criteria_breakdown": {}})
+    # Pydantic v2: report generation uses ``model_dump()``.
+    session.verdict = MagicMock(
+        model_dump=lambda: {"overall_score": 4.6, "criteria_breakdown": {}}
+    )
 
     mock_parsed_llm = {
         "executive_summary": "Danielle is a standout engineer with strong audio networking fundamentals.",

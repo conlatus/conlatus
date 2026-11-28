@@ -20,7 +20,7 @@ import SpecularContainer from "@/components/SpecularContainer";
 import SpecularButton from "@/components/SpecularButton";
 import InterviewRoom from "@/components/interview/InterviewRoom";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+import { apiUrl } from "@/lib/config";
 
 interface InterviewDetails {
   interview_id: string;
@@ -77,7 +77,7 @@ function CandidatePortalContent({ propCode }: { propCode?: string }) {
       setIsVerifyingCode(true);
 
       try {
-        const res = await fetch(`${API_BASE_URL}/interview/details/${encodeURIComponent(code.trim())}`);
+        const res = await fetch(apiUrl(`/interview/details/${encodeURIComponent(code.trim())}`));
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
           throw new Error(err.detail || "Interview access code is invalid or expired.");
@@ -106,7 +106,7 @@ function CandidatePortalContent({ propCode }: { propCode?: string }) {
     setJoinError(null);
 
     try {
-      const res = await fetch(`${API_BASE_URL}/interview/join`, {
+      const res = await fetch(apiUrl("/interview/join"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

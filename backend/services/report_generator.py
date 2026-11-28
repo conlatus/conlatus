@@ -1,6 +1,6 @@
 import json
 import logging
-from typing import Dict, Any, Optional
+from typing import Optional
 import uuid
 import asyncio
 
@@ -48,7 +48,7 @@ class ReportGenerator:
         
         if active_session:
             if active_session.verdict:
-                verdict = active_session.verdict.dict()
+                verdict = active_session.verdict.model_dump()
             
             # Format transcript
             history_lines = []

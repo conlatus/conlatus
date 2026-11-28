@@ -2,6 +2,7 @@
 
 import React, { createContext, useContext, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
+import { API_BASE_URL } from "@/lib/config";
 
 export interface User {
   id: string;
@@ -36,7 +37,7 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+// Same-origin proxy by default (see lib/config.ts); override with NEXT_PUBLIC_API_URL.
 
 // Helper to set cookie client-side for middleware compatibility
 function setCookie(name: string, value: string, days: number = 7) {

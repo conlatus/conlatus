@@ -22,7 +22,7 @@ import SpecularButton from "../SpecularButton";
 import SpecularContainer from "../SpecularContainer";
 import { useVisualProctoring } from "@/hooks/useVisualProctoring";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+import { apiUrl } from "@/lib/config";
 
 export interface InterviewRoomProps {
   interviewId: string;
@@ -163,8 +163,9 @@ export default function InterviewRoom({
           ...getAuthHeaders(),
         };
 
-        const res = await fetch(`${API_BASE_URL}/interview/start`, {
+        const res = await fetch(apiUrl("/interview/start"), {
           method: "POST",
+          credentials: "include",
           headers,
           body: JSON.stringify({
             interview_id: interviewId,
@@ -293,8 +294,9 @@ export default function InterviewRoom({
         setIsProcessing(true);
         try {
           const headers = getAuthHeaders();
-          const res = await fetch(`${API_BASE_URL}/interview/${sessionId}/audio-message`, {
+          const res = await fetch(apiUrl(`/interview/${sessionId}/audio-message`), {
             method: "POST",
+            credentials: "include",
             headers,
             body: formData,
           });
@@ -374,8 +376,9 @@ export default function InterviewRoom({
         ...getAuthHeaders(),
       };
 
-      const res = await fetch(`${API_BASE_URL}/interview/${sessionId}/message`, {
+      const res = await fetch(apiUrl(`/interview/${sessionId}/message`), {
         method: "POST",
+        credentials: "include",
         headers,
         body: JSON.stringify({ message: messageText }),
       });
