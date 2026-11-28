@@ -41,6 +41,8 @@ services:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-conlatus}:${POSTGRES_PASSWORD:-conlatus}@db:5432/${POSTGRES_DB:-conlatus}
       DB_AUTO_CREATE_TABLES: "false"
       ALLOWED_HOSTS: "*"
+      # Allow the browser origin of the web container (adjust for real domains).
+      ALLOWED_ORIGIN_REGEX: ${ALLOWED_ORIGIN_REGEX:-^https?://(localhost|127\.0\.0\.1)(:[0-9]+)?$}
     # Apply versioned schema migrations before serving traffic.
     command: >
       sh -c "alembic upgrade head &&

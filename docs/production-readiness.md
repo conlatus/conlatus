@@ -108,6 +108,21 @@ topology.
 
 ---
 
+## 1b. Hosted previews / dev-server asset blocking
+
+Next.js 16 blocks cross-origin requests to `/_next/*` in **development** unless the
+requesting origin is allowlisted. Behind a preview proxy (or any tunnel/Codespaces
+domain) this shows up as a page that loads but renders unstyled with no JS.
+
+* Fixed in `frontend/next.config.mjs` via `allowedDevOrigins` (defaults cover
+  `*.e2b.app`, `*.e2b.dev`, `*.vercel.app`, ngrok, Cloudflare tunnels, Gitpod and
+  Codespaces). Extend with `ALLOWED_DEV_ORIGINS="host1,host2"`.
+* Production builds are unaffected by this option.
+* Browser requests go to the same-origin `/api/backend` proxy, so no CORS setup
+  is needed. For cross-origin API deployments, set `ALLOWED_ORIGINS` or the
+  optional `ALLOWED_ORIGIN_REGEX` (wildcard subdomains) instead of localhost
+  regexes.
+
 ## 2. Known constraint: in-process session state
 
 Interview sessions (`core/session.py`) and cached interview configs

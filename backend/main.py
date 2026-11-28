@@ -166,14 +166,23 @@ app.add_middleware(
     allowed_hosts=settings.ALLOWED_HOSTS,
 )
 
+# Combine the optional configured pattern with the localhost pattern (dev only)
+# so hosted previews / multi-domain deployments can be allowed via env alone.
+_origin_patterns = [
+    p
+    for p in (
+        settings.ALLOWED_ORIGIN_REGEX,
+        r"^https?://(localhost|127\.0\.0\.1)(:[0-9]+)?$"
+        if settings.ALLOW_LOCALHOST_ORIGINS
+        else None,
+    )
+    if p
+]
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.ALLOWED_ORIGINS,
-    allow_origin_regex=(
-        r"^https?://(localhost|127\.0\.0\.1)(:[0-9]+)?$"
-        if settings.ALLOW_LOCALHOST_ORIGINS
-        else None
-    ),
+    allow_origin_regex="|".join(f"(?:{p})" for p in _origin_patterns) if _origin_patterns else None,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Request-ID"],

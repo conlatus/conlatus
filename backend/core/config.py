@@ -137,6 +137,11 @@ class Settings(BaseSettings):
         ],
         description="Allowed CORS origins",
     )
+    ALLOWED_ORIGIN_REGEX: Optional[str] = Field(
+        default=None,
+        description="Optional regex (single pattern) for additional trusted CORS origins, "
+        "e.g. ^https://([a-z0-9-]+\\.)*example\\.com$",
+    )
     ALLOW_LOCALHOST_ORIGINS: Optional[bool] = Field(
         default=None,
         description="Permit any localhost port via regex (defaults to true outside production)",
