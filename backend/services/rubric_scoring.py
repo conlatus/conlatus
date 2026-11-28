@@ -44,7 +44,7 @@ def calculate_verdict(
                 if isinstance(item, dict):
                     scores.append(item.get("score", 0.0))
                 elif hasattr(item, "score"):
-                    scores.append(getattr(item, "score"))
+                    scores.append(item.score)
             criterion_score = (sum(scores) / len(scores)) if scores else 0.0
             evidence_count = len(scores)
             if evidence_count == 0:
@@ -53,7 +53,7 @@ def calculate_verdict(
             if isinstance(raw_evidence, dict):
                 criterion_score = float(raw_evidence.get("score", 0.0))
             elif hasattr(raw_evidence, "score"):
-                criterion_score = float(getattr(raw_evidence, "score"))
+                criterion_score = float(raw_evidence.score)
             else:
                 criterion_score = float(raw_evidence)
             evidence_count = 1

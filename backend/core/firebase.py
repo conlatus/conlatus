@@ -1,8 +1,11 @@
 import json
 import logging
 import os
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, TYPE_CHECKING
 from datetime import timedelta
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from firebase_admin import App as FirebaseApp
 
 try:
     import firebase_admin
@@ -15,10 +18,12 @@ from core.config import settings
 
 logger = logging.getLogger(__name__)
 
-_app: Optional[firebase_admin.App] = None
+# The SDK is optional at import time, so the handle is typed loosely at runtime
+# and precisely for type checkers.
+_app: Optional["FirebaseApp"] = None
 
 
-def get_firebase_app() -> Optional[firebase_admin.App]:
+def get_firebase_app() -> Optional["FirebaseApp"]:
     """
     Returns the initialized Firebase Admin App singleton, or initializes it if credentials are provided.
     Does not crash if credentials are not configured yet.

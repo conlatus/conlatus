@@ -1,23 +1,43 @@
-fastapi>=0.100.0
-uvicorn>=0.20.0
-pydantic>=2.0.0
-pydantic-settings>=2.0.0
-email-validator>=2.0.0
-sqlalchemy>=2.0.0
-alembic>=1.13.0
-aiosqlite>=0.19.0
-asyncpg>=0.29.0
-psycopg2-binary>=2.9.0
-passlib[bcrypt]>=1.7.4
-bcrypt>=4.0.0
-pyjwt[crypto]>=2.8.0
-slowapi>=0.1.9
-groq>=0.4.0
-httpx>=0.24.0
-pytest>=7.0.0
-pytest-asyncio>=0.21.0
-python-dotenv>=1.0.0
-python-multipart>=0.0.6
-tenacity>=8.0.0
-greenlet>=3.0.0
-firebase-admin>=6.0.0
+# ==============================================================================
+# Conlatus backend runtime dependencies
+#
+# Versions are pinned to the versions this codebase is tested against so that a
+# deployment cannot silently pick up a breaking upstream release.
+# Run `pip install -r backend/requirements.txt` for a reproducible environment.
+# ==============================================================================
+
+# --- Web framework -------------------------------------------------------------
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
+starlette==1.10.0
+
+# --- Configuration & validation -------------------------------------------------
+pydantic==2.14.4
+pydantic-settings==2.16.3
+email-validator==2.4.0
+python-dotenv==1.2.4
+
+# --- Persistence ---------------------------------------------------------------
+sqlalchemy==2.1.9
+alembic==1.20.1
+aiosqlite==0.22.1
+asyncpg==0.32.0
+psycopg2-binary==2.9.13
+greenlet==3.5.6
+
+# --- Security ------------------------------------------------------------------
+bcrypt==5.0.0
+PyJWT[crypto]==2.15.1
+slowapi==0.1.10
+limits==5.8.0
+
+# --- AI providers --------------------------------------------------------------
+groq==1.7.0
+tenacity==9.2.1
+
+# --- Utilities -----------------------------------------------------------------
+httpx==0.28.1
+python-multipart==0.0.34
+
+# --- Optional integrations ------------------------------------------------------
+firebase-admin==7.8.0

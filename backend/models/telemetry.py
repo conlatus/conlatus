@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional, Dict, Any
-from sqlalchemy import ForeignKey, String, Float, DateTime, JSON, UUID, func
+from sqlalchemy import ForeignKey, Index, String, Float, DateTime, JSON, UUID, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from models.base import Base, TimestampMixin, UUIDMixin
@@ -19,6 +19,10 @@ class InterviewTelemetry(Base, UUIDMixin, TimestampMixin):
     - HEAD_DOWN
     """
     __tablename__ = "interview_telemetry"
+    __table_args__ = (
+        # Session timeline scans (report synthesis) sort by time within one interview.
+        Index("ix_telemetry_interview_timestamp", "interview_id", "timestamp"),
+    )
 
     interview_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

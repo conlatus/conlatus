@@ -1,6 +1,6 @@
 import logging
 from typing import Optional, Tuple
-from schemas.dialogue import ProbeDecision, TurnState
+from schemas.dialogue import ProbeDecision
 from core.llm import llm_evaluator
 from core.session import session_store
 from models.schemas import RubricEvidenceItem

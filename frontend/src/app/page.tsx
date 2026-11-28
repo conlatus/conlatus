@@ -16,8 +16,19 @@ import {
   Terminal,
   Activity,
 } from "lucide-react";
-import { HandwritingText } from "@/components/ui/handwriting-text";
-import { ShaderBackground } from "@/components/ui/waves-background";
+import dynamic from "next/dynamic";
+
+// WebGL shader + handwriting effects pull in the `ogl` renderer (~100 KB) and
+// only matter after hydration. Loading them lazily keeps them out of the initial
+// JS bundle and off first paint.
+const ShaderBackground = dynamic(
+  () => import("@/components/ui/waves-background").then((m) => m.ShaderBackground),
+  { ssr: false, loading: () => null },
+);
+const HandwritingText = dynamic(
+  () => import("@/components/ui/handwriting-text").then((m) => m.HandwritingText),
+  { ssr: false, loading: () => null },
+);
 
 function subscribe(callback: () => void) {
   window.addEventListener("storage", callback);

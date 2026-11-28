@@ -1,0 +1,40 @@
+[tool.ruff]
+# Target the minimum supported runtime.
+target-version = "py311"
+line-length = 110
+extend-exclude = ["alembic/versions"]
+
+[tool.ruff.lint]
+# Correctness-focused rule set. Style modernisation (pyupgrade / import sorting)
+# is intentionally not enforced yet: the codebase predates strict formatting and
+# a mass rewrite would obscure review of behavioural changes. Enabled rules catch
+# real bugs: unused names, shadowing, mutable defaults, async misuse.
+select = ["E", "F", "B", "ASYNC"]
+ignore = [
+  "B008",   # FastAPI Depends() in defaults is idiomatic
+  "E501",   # line length is handled by the formatter
+  "B904",   # raise ... from is not required in every handler
+  "UP007",  # Optional[X] is fine and keeps diffs small
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011", "SIM117", "E402"]
+"alembic/*" = ["E402", "F401"]
+"core/llm.py" = ["E402"]
+"main.py" = ["E402"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+filterwarnings = [
+  "ignore::DeprecationWarning:pydantic.*",
+  "ignore::DeprecationWarning:passlib.*",
+  # pytest-asyncio asks for an explicit fixture loop scope; the suite relies on
+  # the default (function-scoped) event loop plus a session-scoped async teardown
+  # fixture, so the option is intentionally left unset.
+  "ignore::pytest.PytestDeprecationWarning",
+]

@@ -5,8 +5,8 @@ import SpecularContainer from "@/components/SpecularContainer";
 import SpecularButton from "@/components/SpecularButton";
 import { AdminInput, AdminTextarea, TagInput } from "@/components/ui/AdminForms";
 import { handleAuthError } from "@/lib/api";
+import { apiUrl } from "@/lib/config";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 export default function SetupInterviewPage() {
   const [roleTitle, setRoleTitle] = useState("");
@@ -39,7 +39,7 @@ export default function SetupInterviewPage() {
   const handleSynthesize = async () => {
     setIsSynthesizing(true);
     try {
-      const response = await fetch(`${API_BASE_URL}/admin/generate-questions`, {
+      const response = await fetch(apiUrl("/admin/generate-questions"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -72,7 +72,7 @@ export default function SetupInterviewPage() {
   const handleGenerateLink = async () => {
     setIsGenerating(true);
     try {
-      const response = await fetch(`${API_BASE_URL}/admin/interviews`, {
+      const response = await fetch(apiUrl("/admin/interviews"), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

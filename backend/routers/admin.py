@@ -3,6 +3,7 @@ import logging
 from typing import List, Optional
 from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import case, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 from sqlalchemy.orm import selectinload
@@ -14,7 +15,6 @@ from models.interview import Interview
 from models.role import Role
 from models.company import Company
 from models.report import Report
-from models.transcript import Transcript
 from schemas.admin import (
     AdminOverviewResponse,
     AdminSettingsPayload,
@@ -26,6 +26,30 @@ from schemas.admin import (
 from services.report_generator import report_generator
 
 logger = logging.getLogger(__name__)
+
+def _company_scope(admin) -> Optional[uuid.UUID]:
+    """
+    Company the requesting recruiter is confined to.
+
+    ``None`` means "no scoping" and is only granted to admins without a company
+    (platform operators). Recruiters always carry a company and only ever see
+    that company's pipeline.
+    """
+    role = (getattr(admin, "role", "") or "").lower()
+    if role == "admin" and getattr(admin, "company_id", None) is None:
+        return None
+    return getattr(admin, "company_id", None)
+
+
+def _apply_company_filter(stmt, company_id: Optional[uuid.UUID]):
+    """Restrict an Interview/Report query to one company via the role join."""
+    if company_id is None:
+        return stmt
+    return stmt.join(Interview.role).where(Role.company_id == company_id)
+
+
+# Number of most-recent interviews hydrated for the dashboard stream.
+OVERVIEW_SAMPLE_SIZE = 50
 
 router = APIRouter(
     prefix="/admin", 
@@ -158,13 +182,14 @@ async def create_interview(
         # Synchronize interview invitation and role config to Firestore
         try:
             from services.firestore_service import firestore_service
+            interview_store.create_interview(config)
             firestore_service.sync_session_bg(
                 session_id=str(interview_uuid),
                 role_title=role,
                 company_name=company,
                 candidate_id=f"candidate-{str(interview_uuid)[:8]}",
                 status="created",
-                config=config.dict() if config else None,
+                config=config.model_dump() if config else None,
             )
         except Exception as fs_inv_err:
             logger.debug(f"Firestore interview invitation sync notice: {fs_inv_err}")
@@ -182,32 +207,61 @@ async def get_admin_overview(
     """
     Returns high-level KPI dashboard metrics, alerts, and candidate stream.
     """
-    stmt = select(Interview).options(
-        selectinload(Interview.role).selectinload(Role.company),
-        selectinload(Interview.report)
-    ).order_by(Interview.created_at.desc())
+    company_id = _company_scope(current_admin)
+
+    # 1) Aggregate KPIs in SQL (one round-trip, constant memory).
+    status_stmt = _apply_company_filter(
+        select(Interview.status, func.count(Interview.id)), company_id
+    ).group_by(Interview.status)
+    status_rows = await db.execute(status_stmt)
+    status_counts = {str(status).lower(): count for status, count in status_rows.all()}
+
+    score_stmt = _apply_company_filter(
+        select(Report).join(Interview, Report.interview_id == Interview.id), company_id
+    ).with_only_columns(
+                func.count(Report.id),
+                func.avg(Report.overall_score),
+                func.sum(
+                    case(
+                        (
+                            or_(
+                                Report.overall_score >= 3.0,
+                                func.lower(Report.recommendation).like("hire%"),
+                            ),
+                            1,
+                        ),
+                        else_=0,
+                    )
+                ),
+    )
+    score_row = (await db.execute(score_stmt)).one()
+    scored_count = int(score_row[0] or 0)
+    total_score = float(score_row[1] or 0.0) * scored_count if scored_count else 0.0
+    passed_count = int(score_row[2] or 0)
+
+    total_interviews = sum(status_counts.values())
+
+    # 2) Load only the most recent slice for the dashboard stream.
+    stmt = _apply_company_filter(
+        select(Interview).options(
+            selectinload(Interview.role).selectinload(Role.company),
+            selectinload(Interview.report),
+        ),
+        company_id,
+    ).order_by(Interview.created_at.desc()).limit(OVERVIEW_SAMPLE_SIZE)
     res = await db.execute(stmt)
     interviews = res.scalars().all()
 
-    total_interviews = len(interviews)
-    completed_interviews = 0
-    in_progress_interviews = 0
-    pending_interviews = 0
-    total_score = 0.0
-    scored_count = 0
-    passed_count = 0
+    completed_interviews = (
+        status_counts.get("completed", 0) + status_counts.get("length_limited", 0)
+    )
+    in_progress_interviews = status_counts.get("in_progress", 0) + status_counts.get("active", 0)
+    pending_interviews = total_interviews - completed_interviews - in_progress_interviews
 
     candidate_items: List[CandidateListItem] = []
 
     for inv in interviews:
         status_norm = inv.status.lower()
-        if status_norm in ("completed", "length_limited"):
-            completed_interviews += 1
-        elif status_norm in ("in_progress", "active"):
-            in_progress_interviews += 1
-        else:
-            pending_interviews += 1
-
         overall_score = None
         recommendation = None
         human_decision = None
@@ -216,10 +270,6 @@ async def get_admin_overview(
             overall_score = round(inv.report.overall_score, 1)
             recommendation = inv.report.recommendation
             human_decision = inv.report.human_decision
-            total_score += inv.report.overall_score
-            scored_count += 1
-            if inv.report.overall_score >= 3.0 or (recommendation and "hire" in recommendation.lower() and "no" not in recommendation.lower()):
-                passed_count += 1
 
         candidate_items.append(
             CandidateListItem(
@@ -297,22 +347,50 @@ async def get_admin_overview(
 async def list_candidates(
     search: Optional[str] = Query(None, description="Search term for name, email, or role"),
     status: Optional[str] = Query(None, description="Filter by status: 'all', 'completed', 'in_progress', 'pending'"),
+    limit: int = Query(100, ge=1, le=500, description="Maximum candidates to return"),
+    offset: int = Query(0, ge=0, description="Pagination offset"),
     db: AsyncSession = Depends(get_db),
     current_admin = Depends(get_current_admin),
 ):
     """
-    Searchable, filterable candidate database with score, recommendation, and status.
+    Searchable, filterable candidate database.
+
+    Filters run in SQL first (with a bounded page size) so the endpoint stays
+    fast as the pipeline grows, instead of loading every interview into Python.
     """
-    stmt = select(Interview).options(
-        selectinload(Interview.role).selectinload(Role.company),
-        selectinload(Interview.report)
+    company_id = _company_scope(current_admin)
+    stmt = _apply_company_filter(
+        select(Interview).options(
+            selectinload(Interview.role).selectinload(Role.company),
+            selectinload(Interview.report)
+        ),
+        company_id,
     ).order_by(Interview.created_at.desc())
+
+    if status and status.lower() not in ("all", ""):
+        status_norm = status.lower()
+        if status_norm in ("in_progress", "in-progress", "active"):
+            stmt = stmt.where(Interview.status.in_(["in_progress", "active"]))
+        elif status_norm == "completed":
+            stmt = stmt.where(Interview.status.in_(["completed", "length_limited"]))
+        elif status_norm in ("pending", "created"):
+            stmt = stmt.where(~Interview.status.in_(["completed", "length_limited", "in_progress", "active"]))
+
+    if search and search.strip():
+        term = f"%{search.strip().lower()}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(Interview.candidate_name).like(term),
+                func.lower(Interview.candidate_email).like(term),
+                func.lower(Role.title).like(term),
+            )
+        )
+
+    stmt = stmt.limit(limit).offset(offset)
     res = await db.execute(stmt)
     interviews = res.scalars().all()
 
     candidates: List[CandidateListItem] = []
-    search_lower = search.lower().strip() if search else None
-    status_filter = status.lower().strip() if status and status.lower() != "all" else None
 
     for inv in interviews:
         role_title = inv.role.title if inv.role else "Software Engineer"
@@ -320,26 +398,6 @@ async def list_candidates(
         
         status_norm = inv.status.lower()
         norm_status = "completed" if status_norm in ("completed", "length_limited") else ("in-progress" if status_norm == "in_progress" else "pending")
-
-        # Apply status filter
-        if status_filter:
-            if status_filter in ("in_progress", "in-progress") and norm_status != "in-progress":
-                continue
-            elif status_filter == "completed" and norm_status != "completed":
-                continue
-            elif status_filter in ("pending", "created") and norm_status != "pending":
-                continue
-
-        # Apply search filter
-        if search_lower:
-            text_match = (
-                search_lower in inv.candidate_name.lower() or
-                search_lower in inv.candidate_email.lower() or
-                search_lower in role_title.lower() or
-                search_lower in comp_name.lower()
-            )
-            if not text_match:
-                continue
 
         candidates.append(
             CandidateListItem(
@@ -371,15 +429,20 @@ async def get_candidate_detail(
     Returns full in-depth interview session details, rubric breakdown,
     synthesis quotes, transcripts, and human decision.
     """
-    stmt = select(Interview).options(
-        selectinload(Interview.role).selectinload(Role.company),
-        selectinload(Interview.report),
-        selectinload(Interview.transcripts)
-    ).where(Interview.id == interview_id)
+    company_id = _company_scope(current_admin)
+    stmt = _apply_company_filter(
+        select(Interview).options(
+            selectinload(Interview.role).selectinload(Role.company),
+            selectinload(Interview.report),
+            selectinload(Interview.transcripts)
+        ).where(Interview.id == interview_id),
+        company_id,
+    )
     res = await db.execute(stmt)
     inv = res.scalar_one_or_none()
 
     if not inv:
+        # 404 (not 403) so cross-tenant ids are not enumerable.
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Candidate interview not found")
 
     report = inv.report
@@ -436,16 +499,19 @@ async def record_candidate_decision(
     """
     Records recruiter human verdict ('hired', 'rejected', 'next_round', 'under_review') and notes.
     """
+    company_id = _company_scope(current_admin)
+    inv_res = await db.execute(
+        _apply_company_filter(select(Interview).where(Interview.id == interview_id), company_id)
+    )
+    inv = inv_res.scalar_one_or_none()
+    if not inv:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Interview not found")
+
     stmt = select(Report).where(Report.interview_id == interview_id)
     res = await db.execute(stmt)
     report = res.scalar_one_or_none()
 
     if not report:
-        # Create a report shell if interview exists
-        inv_res = await db.execute(select(Interview).where(Interview.id == interview_id))
-        inv = inv_res.scalar_one_or_none()
-        if not inv:
-            raise HTTPException(status_code=404, detail="Interview not found")
         
         report = Report(
             interview_id=interview_id,
@@ -479,10 +545,15 @@ async def retrigger_candidate_report(
     """
     Regenerates the assessment report for a candidate session.
     """
-    inv_res = await db.execute(select(Interview).where(Interview.id == interview_id))
+    inv_res = await db.execute(
+        _apply_company_filter(
+            select(Interview).where(Interview.id == interview_id),
+            _company_scope(current_admin),
+        )
+    )
     inv = inv_res.scalar_one_or_none()
     if not inv:
-        raise HTTPException(status_code=404, detail="Interview not found")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Interview not found")
 
     # Clear existing report if any
     rep_res = await db.execute(select(Report).where(Report.interview_id == interview_id))
@@ -519,8 +590,17 @@ async def update_settings(
 ):
     """
     Updates recruiter configuration.
+
+    Access is gated by ``get_current_admin`` (recruiter or admin) because these
+    settings are process-wide rather than per-tenant; per-company settings would
+    need their own storage and would then warrant an admin-only guard.
     """
     global _admin_settings
     _admin_settings = payload
-    logger.info(f"Admin settings updated: model={payload.model_name}, threshold={payload.rubric_threshold}")
+    logger.info(
+        "Admin settings updated by %s: model=%s, threshold=%s",
+        current_admin.email,
+        payload.model_name,
+        payload.rubric_threshold,
+    )
     return _admin_settings

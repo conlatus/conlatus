@@ -1,5 +1,4 @@
 import datetime
-import json
 import os
 import sys
 import uuid
@@ -24,9 +23,6 @@ from models.base import Base
 from models.user import User
 from models.company import Company
 from models.role import Role
-from models.interview import Interview
-from models.report import Report
-from models.transcript import Transcript
 from core.security import (
     create_access_token,
     create_interview_token,

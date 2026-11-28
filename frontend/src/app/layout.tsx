@@ -1,15 +1,12 @@
-import { Geist, Geist_Mono } from "next/font/google";
+import { GeistSans } from "geist/font/sans";
+import { GeistMono } from "geist/font/mono";
 import "./globals.css";
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
-  subsets: ["latin"],
-});
-
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
-  subsets: ["latin"],
-});
+// Self-hosted Geist fonts (from the `geist` package) remove the build-time
+// dependency on fonts.googleapis.com and eliminate the render-blocking request
+// to a third-party origin, improving LCP and enabling strict CSPs.
+const geistSans = GeistSans;
+const geistMono = GeistMono;
 
 export const metadata = {
   title: "Conlatus — AI Technical Interview Platform",

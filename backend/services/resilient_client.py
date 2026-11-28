@@ -1,148 +1,201 @@
+"""
+Resilient Groq client: timeouts, bounded retries, model fallback, JSON repair.
+
+Design goals
+------------
+* Never hang a request: every call carries an explicit timeout.
+* Never retry deterministically-failing errors (auth, 404, bad JSON).
+* Degrade to a cheaper model before failing the turn.
+* Surface actionable errors (auth vs rate limit vs transient) to callers.
+"""
+
+import hashlib
+import json
 import logging
 import os
-from typing import Optional, Dict, Any, List
-import json
+import re
 import time
+from typing import Any, Dict, List, Optional
 
 from tenacity import (
     retry,
-    stop_after_attempt,
-    wait_exponential,
-    retry_if_exception_type,
     retry_if_exception,
+    stop_after_attempt,
+    wait_random_exponential,
 )
+
+from core.cache import TTLCache
+from core.config import settings
 
 logger = logging.getLogger(__name__)
 
+_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
+
+
 class RetryableLLMError(Exception):
-    """Exception that should trigger a retry."""
-    pass
+    """Transient failure (rate limit, 5xx, timeout) - safe to retry."""
+
 
 class NonRetryableLLMError(Exception):
-    """Exception that should fail immediately."""
-    pass
+    """Deterministic failure (auth, model not found, invalid payload)."""
+
+
+_AUTH_MARKERS = ("authentication", "unauthorized", "401", "invalid api key", "permissiondenied")
+_NOT_FOUND_MARKERS = ("404", "model_not_found", "does not exist", "not found")
+_RATE_MARKERS = ("rate limit", "ratelimit", "429", "tokens per minute", "tpd", "rpm")
+_TRANSIENT_MARKERS = ("timeout", "timed out", "connection", "502", "503", "504", "500", "overloaded", "unavailable")
 
 
 def should_retry(exception: BaseException) -> bool:
-    """Determine if we should retry based on the exception message/type."""
+    """Tenacity predicate: only retry errors that are plausibly transient."""
     if isinstance(exception, RetryableLLMError):
         return True
     if isinstance(exception, NonRetryableLLMError):
         return False
-        
-    err_str = str(exception).lower()
-    # 404 Model not found or missing access should fail immediately without retrying
-    if "404" in err_str or "model_not_found" in err_str or "does not exist" in err_str:
+
+    err = str(exception).lower()
+    if any(m in err for m in _AUTH_MARKERS + _NOT_FOUND_MARKERS):
         return False
-    # Rate limits and server errors
-    if "rate limit" in err_str or "429" in err_str:
-        logger.warning("Rate limit hit. Retrying...")
-        return True
-    if "503" in err_str or "500" in err_str or "502" in err_str or "504" in err_str:
-        logger.warning(f"Server error {err_str[:50]}. Retrying...")
-        return True
-    if "connection" in err_str or "timeout" in err_str:
-        logger.warning("Connection error. Retrying...")
-        return True
-        
-    # Default to not retrying unknown errors to avoid long hangs
-    return False
+    return any(m in err for m in _RATE_MARKERS + _TRANSIENT_MARKERS)
+
+
+def _clean_json(raw: str) -> str:
+    """Strip markdown fences and isolate the outermost JSON object."""
+    cleaned = _FENCE_RE.sub("", raw.strip())
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        cleaned = cleaned[start : end + 1]
+    return cleaned.strip()
+
 
 class ResilientLLMClient:
-    """
-    A wrapper around Groq (or fallback models) that uses tenacity for exponential backoff.
-    """
-    def __init__(self, api_key: Optional[str] = None):
-        self.api_key = api_key or os.environ.get("GROQ_API_KEY")
+    """Thin, resilient wrapper around the Groq chat completions API."""
+
+    def __init__(self, api_key: Optional[str] = None, enable_cache: bool = True):
+        self.api_key = api_key or settings.GROQ_API_KEY or os.environ.get("GROQ_API_KEY")
         self.client = None
+        self.timeout = settings.GROQ_TIMEOUT_SECONDS
+        # Identical (prompt, model) pairs are common for question generation and
+        # report synthesis retries; a short TTL cache avoids paying twice.
+        self._cache: Optional[TTLCache[str, Dict[str, Any]]] = (
+            TTLCache(max_size=512, default_ttl=600.0) if enable_cache else None
+        )
+
         if self.api_key:
             try:
                 from groq import Groq
-                self.client = Groq(api_key=self.api_key)
-            except ImportError:
-                logger.warning("Groq package not installed. Will use mock.")
-                pass
-            except Exception as e:
-                logger.error(f"Failed to initialize Groq: {e}")
 
+                self.client = Groq(
+                    api_key=self.api_key,
+                    timeout=self.timeout,
+                    max_retries=settings.GROQ_MAX_RETRIES,
+                )
+            except ImportError:  # pragma: no cover - dependency is required
+                logger.warning("groq package is not installed; LLM calls will fail fast.")
+            except Exception as exc:  # pragma: no cover
+                logger.error("Failed to initialize Groq client: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Internal execution
+    # ------------------------------------------------------------------
     @retry(
         retry=retry_if_exception(should_retry),
-        wait=wait_exponential(multiplier=1, min=1, max=10),
-        stop=stop_after_attempt(4),
-        reraise=True
+        wait=wait_random_exponential(multiplier=0.8, max=12),
+        stop=stop_after_attempt(3),
+        reraise=True,
     )
-    def _execute_chat_completion(self, messages: List[Dict[str, str]], model: str, temperature: float = 0.2) -> str:
+    def _execute_chat_completion(
+        self,
+        messages: List[Dict[str, str]],
+        model: str,
+        temperature: float = 0.2,
+        max_tokens: Optional[int] = None,
+    ) -> str:
         if not self.client:
-            raise NonRetryableLLMError("Groq client not initialized")
-            
+            raise NonRetryableLLMError("Groq client not initialized (missing GROQ_API_KEY).")
+
+        started = time.perf_counter()
         try:
             response = self.client.chat.completions.create(
                 model=model,
                 messages=messages,
                 response_format={"type": "json_object"},
                 temperature=temperature,
+                **({"max_tokens": max_tokens} if max_tokens else {}),
             )
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            logger.debug("LLM call model=%s ok in %.0f ms", model, elapsed_ms)
             return response.choices[0].message.content or "{}"
-        except Exception as e:
-            err_str = str(e).lower()
-            if "authentication" in err_str or "unauthorized" in err_str or "401" in err_str:
-                raise NonRetryableLLMError("Groq API authentication failed.") from e
-            if "invalid api key" in err_str:
-                raise NonRetryableLLMError("Invalid API key.") from e
-            if "404" in err_str or "model_not_found" in err_str or "does not exist" in err_str:
-                raise NonRetryableLLMError(f"Groq model {model} not found or inaccessible: {e}") from e
-                
-            if should_retry(e):
-                raise RetryableLLMError(str(e)) from e
-            raise NonRetryableLLMError(str(e)) from e
+        except Exception as exc:
+            err = str(exc).lower()
+            if any(m in err for m in _AUTH_MARKERS):
+                raise NonRetryableLLMError("Groq API authentication failed.") from exc
+            if any(m in err for m in _NOT_FOUND_MARKERS):
+                raise NonRetryableLLMError(f"Groq model {model} not found or inaccessible.") from exc
+            if any(m in err for m in _RATE_MARKERS):
+                raise RetryableLLMError(f"Groq rate limit hit for {model}.") from exc
+            if should_retry(exc):
+                raise RetryableLLMError(str(exc)) from exc
+            raise NonRetryableLLMError(str(exc)) from exc
 
+    def _cache_key(self, messages: List[Dict[str, str]], model: str, temperature: float) -> str:
+        blob = json.dumps({"m": messages, "model": model, "t": temperature}, sort_keys=True)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
     def get_json_completion(
-        self, 
-        messages: List[Dict[str, str]], 
+        self,
+        messages: List[Dict[str, str]],
         primary_model: Optional[str] = None,
         fallback_model: Optional[str] = None,
-        temperature: float = 0.2
+        temperature: float = 0.2,
+        max_tokens: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """
-        Executes a chat completion with fallback logic.
-        """
-        p_model = primary_model or os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
-        f_model = fallback_model or os.environ.get("GROQ_FALLBACK_MODEL", "openai/gpt-oss-20b")
+        """Execute a chat completion and return parsed JSON, with fallback."""
+        p_model = primary_model or settings.GROQ_MODEL or os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+        f_model = fallback_model or settings.GROQ_FALLBACK_MODEL or os.environ.get(
+            "GROQ_FALLBACK_MODEL", "openai/gpt-oss-20b"
+        )
         if p_model == f_model:
-            f_model = "openai/gpt-oss-20b" if p_model != "openai/gpt-oss-20b" else "qwen/qwen3.8-27b"
+            f_model = "openai/gpt-oss-20b" if p_model != "openai/gpt-oss-20b" else "llama-3.3-70b-versatile"
 
-        # Try primary model
-        try:
-            raw_response = self._execute_chat_completion(
-                messages=messages, 
-                model=p_model, 
-                temperature=temperature
-            )
-        except Exception as e:
-            logger.error(f"Primary model {p_model} failed after retries: {e}. Attempting fallback to {f_model}...")
+        cache_key = self._cache_key(messages, p_model, temperature)
+        if self._cache is not None:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                logger.debug("LLM cache hit (model=%s)", p_model)
+                return cached
+
+        last_error: Optional[BaseException] = None
+        for model in (p_model, f_model):
             try:
-                # Try fallback model once
-                raw_response = self._execute_chat_completion(
-                    messages=messages, 
-                    model=f_model, 
-                    temperature=temperature
+                raw = self._execute_chat_completion(
+                    messages=messages,
+                    model=model,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
                 )
-            except Exception as fallback_e:
-                logger.error(f"Fallback model {f_model} failed: {fallback_e}")
-                raise NonRetryableLLMError("All LLM models failed.") from fallback_e
+                parsed = json.loads(_clean_json(raw))
+                if not isinstance(parsed, dict):
+                    raise NonRetryableLLMError("LLM returned a non-object JSON payload.")
+                if self._cache is not None:
+                    self._cache.set(cache_key, parsed)
+                return parsed
+            except NonRetryableLLMError as exc:
+                # Auth/model errors apply to every model; only a *model-specific*
+                # 404 is worth trying on the fallback.
+                last_error = exc
+                if any(m in str(exc).lower() for m in _AUTH_MARKERS):
+                    raise
+                logger.warning("Model %s failed (%s); trying %s.", model, exc, f_model)
+            except json.JSONDecodeError as exc:
+                last_error = exc
+                logger.warning("Model %s returned invalid JSON; trying fallback.", model)
+            except Exception as exc:
+                last_error = exc
+                logger.warning("Model %s failed after retries (%s); trying fallback.", model, exc)
 
-        # Clean JSON
-        clean_json = raw_response.strip()
-        if clean_json.startswith("```"):
-            lines = clean_json.splitlines()
-            if lines and lines[0].startswith("```"):
-                lines = lines[1:]
-            if lines and lines[-1].startswith("```"):
-                lines = lines[:-1]
-            clean_json = "\n".join(lines).strip()
-            
-        try:
-            return json.loads(clean_json)
-        except json.JSONDecodeError as e:
-            logger.error(f"Failed to parse LLM JSON: {e}")
-            raise NonRetryableLLMError("LLM returned invalid JSON structure.") from e
+        raise NonRetryableLLMError(f"All LLM models failed. Last error: {last_error}")

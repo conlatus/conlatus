@@ -104,15 +104,30 @@ export interface AdminSettingsPayload {
   openai_api_key_configured: boolean;
 }
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+export { API_BASE_URL } from "./config";
+import { apiUrl } from "./config";
+
+const DEFAULT_TIMEOUT_MS = 20_000;
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail?: string;
+
+  constructor(message: string, status: number, detail?: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
 
 function getAuthHeaders(): HeadersInit {
   let token: string | null = null;
   if (typeof window !== "undefined") {
-    token =
-      localStorage.getItem("access_token") ||
-      localStorage.getItem("admin_token");
+    token = localStorage.getItem("access_token") || localStorage.getItem("admin_token");
     if (!token) {
+      // Fallback: the server also sets an HttpOnly cookie, which `fetch` with
+      // credentials: "include" sends automatically.
       const match = document.cookie.match(new RegExp("(^| )auth_token=([^;]+)"));
       if (match) token = match[2];
     }
@@ -126,114 +141,100 @@ function getAuthHeaders(): HeadersInit {
 
 export function handleAuthError(res: Response) {
   if (res.status === 401 && typeof window !== "undefined") {
-    // Clear invalid or stale admin credentials
     localStorage.removeItem("access_token");
     localStorage.removeItem("admin_token");
     document.cookie = "auth_token=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;";
-    
-    // Redirect to login if currently on an admin page
-    if (window.location.pathname.startsWith("/admin") && !window.location.pathname.startsWith("/admin/login")) {
+
+    if (
+      window.location.pathname.startsWith("/admin") &&
+      !window.location.pathname.startsWith("/admin/login")
+    ) {
       const redirectUrl = `/admin/login?redirect=${encodeURIComponent(window.location.pathname)}`;
       window.location.href = redirectUrl;
     }
   }
 }
 
-export async function fetchAdminOverview(): Promise<AdminOverviewResponse> {
-  const res = await fetch(`${API_BASE_URL}/admin/overview`, {
-    headers: getAuthHeaders(),
-  });
+async function request<T>(
+  path: string,
+  init: RequestInit = {},
+  options: { timeoutMs?: number } = {},
+): Promise<T> {
+  // In-flight calls must not hang the UI: abort after the timeout budget.
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+
+  let res: Response;
+  try {
+    res = await fetch(apiUrl(path), {
+      credentials: "include",
+      ...init,
+      headers: { ...getAuthHeaders(), ...(init.headers ?? {}) },
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if ((err as Error).name === "AbortError") {
+      throw new ApiError("Request timed out. Please check your connection and retry.", 408);
+    }
+    throw new ApiError("Network error. Please check your connection.", 0);
+  } finally {
+    clearTimeout(timeout);
+  }
+
   if (!res.ok) {
     handleAuthError(res);
-    throw new Error(`Failed to load admin overview: ${res.statusText}`);
+    let detail: string | undefined;
+    try {
+      const body = await res.json();
+      detail = typeof body?.detail === "string" ? body.detail : undefined;
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new ApiError(detail || `Request failed (${res.status})`, res.status, detail);
   }
-  return res.json();
+
+  if (res.status === 204) return undefined as T;
+  return (await res.json()) as T;
 }
 
-export async function fetchCandidates(
-  search?: string,
-  status?: string
-): Promise<CandidateListItem[]> {
+export function fetchAdminOverview(): Promise<AdminOverviewResponse> {
+  return request<AdminOverviewResponse>("/admin/overview");
+}
+
+export function fetchCandidates(search?: string, status?: string): Promise<CandidateListItem[]> {
   const params = new URLSearchParams();
   if (search && search.trim()) params.set("search", search.trim());
   if (status && status !== "all") params.set("status", status);
-
-  const url = `${API_BASE_URL}/admin/candidates?${params.toString()}`;
-  const res = await fetch(url, {
-    headers: getAuthHeaders(),
-  });
-  if (!res.ok) {
-    handleAuthError(res);
-    throw new Error(`Failed to fetch candidates: ${res.statusText}`);
-  }
-  return res.json();
+  const qs = params.toString();
+  return request<CandidateListItem[]>(`/admin/candidates${qs ? `?${qs}` : ""}`);
 }
 
-export async function fetchCandidateDetail(
-  id: string
-): Promise<CandidateDetailResponse> {
-  const res = await fetch(`${API_BASE_URL}/admin/candidates/${id}`, {
-    headers: getAuthHeaders(),
-  });
-  if (!res.ok) {
-    handleAuthError(res);
-    throw new Error(`Failed to fetch candidate details: ${res.statusText}`);
-  }
-  return res.json();
+export function fetchCandidateDetail(id: string): Promise<CandidateDetailResponse> {
+  return request<CandidateDetailResponse>(`/admin/candidates/${id}`);
 }
 
-export async function submitCandidateDecision(
+export function submitCandidateDecision(
   id: string,
   decision: string,
-  notes?: string
+  notes?: string,
 ): Promise<{ status: string; human_decision: string; human_notes: string }> {
-  const res = await fetch(`${API_BASE_URL}/admin/candidates/${id}/decision`, {
+  return request(`/admin/candidates/${id}/decision`, {
     method: "POST",
-    headers: getAuthHeaders(),
     body: JSON.stringify({ decision, notes }),
   });
-  if (!res.ok) {
-    handleAuthError(res);
-    throw new Error(`Failed to submit recruiter decision: ${res.statusText}`);
-  }
-  return res.json();
 }
 
-export async function retriggerCandidateReport(
-  id: string
-): Promise<{ status: string; report_id?: string }> {
-  const res = await fetch(`${API_BASE_URL}/admin/candidates/${id}/retrigger`, {
+export function retriggerCandidateReport(id: string): Promise<{ status: string; report_id?: string }> {
+  return request(`/admin/candidates/${id}/retrigger`, { method: "POST" });
+}
+
+export function fetchAdminSettings(): Promise<AdminSettingsPayload> {
+  return request<AdminSettingsPayload>("/admin/settings");
+}
+
+export function updateAdminSettings(payload: AdminSettingsPayload): Promise<AdminSettingsPayload> {
+  return request<AdminSettingsPayload>("/admin/settings", {
     method: "POST",
-    headers: getAuthHeaders(),
-  });
-  if (!res.ok) {
-    handleAuthError(res);
-    throw new Error(`Failed to re-trigger candidate report: ${res.statusText}`);
-  }
-  return res.json();
-}
-
-export async function fetchAdminSettings(): Promise<AdminSettingsPayload> {
-  const res = await fetch(`${API_BASE_URL}/admin/settings`, {
-    headers: getAuthHeaders(),
-  });
-  if (!res.ok) {
-    handleAuthError(res);
-    throw new Error(`Failed to load admin settings: ${res.statusText}`);
-  }
-  return res.json();
-}
-
-export async function updateAdminSettings(
-  payload: AdminSettingsPayload
-): Promise<AdminSettingsPayload> {
-  const res = await fetch(`${API_BASE_URL}/admin/settings`, {
-    method: "POST",
-    headers: getAuthHeaders(),
     body: JSON.stringify(payload),
   });
-  if (!res.ok) {
-    throw new Error(`Failed to update settings: ${res.statusText}`);
-  }
-  return res.json();
 }

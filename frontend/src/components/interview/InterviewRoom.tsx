@@ -22,7 +22,7 @@ import SpecularButton from "../SpecularButton";
 import SpecularContainer from "../SpecularContainer";
 import { useVisualProctoring } from "@/hooks/useVisualProctoring";
 
-const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+import { apiUrl } from "@/lib/config";
 
 export interface InterviewRoomProps {
   interviewId: string;
@@ -124,11 +124,16 @@ export default function InterviewRoom({
   }, [token]);
 
   const speakText = (text: string) => {
-    if ("speechSynthesis" in window) {
+    if (!("speechSynthesis" in window)) return;
+    try {
       window.speechSynthesis.cancel();
       const utterance = new SpeechSynthesisUtterance(text);
       utterance.rate = 1.0;
       window.speechSynthesis.speak(utterance);
+    } catch (ttsError) {
+      // Read-aloud is a progressive enhancement: a TTS failure (blocked audio
+      // context, missing voice, browser quota) must never break the turn.
+      console.warn("Speech synthesis unavailable:", ttsError);
     }
   };
 
@@ -163,8 +168,9 @@ export default function InterviewRoom({
           ...getAuthHeaders(),
         };
 
-        const res = await fetch(`${API_BASE_URL}/interview/start`, {
+        const res = await fetch(apiUrl("/interview/start"), {
           method: "POST",
+          credentials: "include",
           headers,
           body: JSON.stringify({
             interview_id: interviewId,
@@ -293,8 +299,9 @@ export default function InterviewRoom({
         setIsProcessing(true);
         try {
           const headers = getAuthHeaders();
-          const res = await fetch(`${API_BASE_URL}/interview/${sessionId}/audio-message`, {
+          const res = await fetch(apiUrl(`/interview/${sessionId}/audio-message`), {
             method: "POST",
+            credentials: "include",
             headers,
             body: formData,
           });
@@ -374,32 +381,52 @@ export default function InterviewRoom({
         ...getAuthHeaders(),
       };
 
-      const res = await fetch(`${API_BASE_URL}/interview/${sessionId}/message`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ message: messageText }),
-      });
+      let data: {
+        next_question?: string | null;
+        status?: string;
+      };
 
-      if (!res.ok) {
-        throw new Error("Failed to send response");
+      try {
+        const res = await fetch(apiUrl(`/interview/${sessionId}/message`), {
+          method: "POST",
+          credentials: "include",
+          headers,
+          body: JSON.stringify({ message: messageText }),
+        });
+
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          throw new Error(errBody.detail || `Request failed (${res.status})`);
+        }
+
+        data = await res.json();
+      } catch (err) {
+        console.error("Failed to send message:", err);
+        alert(
+          err instanceof Error && err.name !== "TypeError"
+            ? err.message
+            : "Failed to submit response. Please check your connection and retry."
+        );
+        return;
       }
 
-      const data = await res.json();
-      if (data.next_question) {
-        setCurrentQuestion(data.next_question);
-        setTranscript((prev) => [...prev, { role: "interviewer", content: data.next_question }]);
-        speakText(data.next_question);
-      } else if (data.status === "completed" || data.status === "length_limited") {
-        setIsCompleted(true);
-        const conclusionMsg =
-          "Thank you for completing the technical interview! All responses have been captured for candidate scoring.";
-        setCurrentQuestion("Interview Completed");
-        setTranscript((prev) => [...prev, { role: "interviewer", content: conclusionMsg }]);
-        speakText(conclusionMsg);
+      // Post-processing is cosmetic; never surface failures as a submit error.
+      try {
+        if (data.next_question) {
+          setCurrentQuestion(data.next_question);
+          setTranscript((prev) => [...prev, { role: "interviewer", content: data.next_question as string }]);
+          speakText(data.next_question);
+        } else if (data.status === "completed" || data.status === "length_limited") {
+          setIsCompleted(true);
+          const conclusionMsg =
+            "Thank you for completing the technical interview! All responses have been captured for candidate scoring.";
+          setCurrentQuestion("Interview Completed");
+          setTranscript((prev) => [...prev, { role: "interviewer", content: conclusionMsg }]);
+          speakText(conclusionMsg);
+        }
+      } catch (renderError) {
+        console.warn("Failed to render interviewer response:", renderError);
       }
-    } catch (err) {
-      console.error("Failed to send message:", err);
-      alert("Failed to submit response. Please retry.");
     } finally {
       setIsProcessing(false);
     }

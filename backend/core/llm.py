@@ -195,7 +195,7 @@ Do NOT include inline code comments or markdown formatting in your JSON output.
                 max_followups=max_followups,
                 rubric_criteria=rubric_criteria,
             )
-        except Exception as e:
+        except Exception:
             return self._mock_evaluate(
                 current_question=current_question,
                 candidate_response=candidate_response,

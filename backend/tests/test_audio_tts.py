@@ -10,12 +10,10 @@ try:
     from main import app
     from core.tts import chunk_sentences
     from core.llm import LLMEvaluationOutput
-    import rubric_config
 except ImportError:
     from backend.main import app
     from backend.core.tts import chunk_sentences
     from backend.core.llm import LLMEvaluationOutput
-    import backend.rubric_config as rubric_config
 
 client = TestClient(app)
 

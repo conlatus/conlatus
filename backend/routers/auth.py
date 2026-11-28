@@ -1,19 +1,24 @@
+"""Recruiter/admin authentication: registration, login, Firebase SSO, refresh."""
+
+import logging
 import secrets
 import uuid
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from slowapi import Limiter
-from slowapi.util import get_remote_address
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.deps import get_current_user
 from core.database import get_db
 from core.firebase import verify_firebase_token
+from core.ratelimit import limiter
 from core.security import (
+    clear_auth_cookie,
     create_access_token,
     create_refresh_token,
     decode_token,
     hash_password,
+    set_auth_cookie,
     verify_password,
 )
 from models.company import Company
@@ -27,76 +32,91 @@ from schemas.auth import (
     UserResponse,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/api/v1/auth", tags=["Authentication & Authorization"])
-limiter = Limiter(key_func=get_remote_address)
 
 
-@router.post(
-    "/register",
-    response_model=TokenResponse,
-    status_code=status.HTTP_201_CREATED,
-    summary="Register a new recruiter or admin account",
-)
-async def register(
-    req: RegisterRequest,
-    response: Response,
-    db: AsyncSession = Depends(get_db),
-):
-    """Registers a new user account, creating company metadata if specified."""
-    # 1. Check if user already exists
-    existing_stmt = select(User).where(User.email == req.email.lower())
-    existing_res = await db.execute(existing_stmt)
-    if existing_res.scalar_one_or_none():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="An account with this email address already exists.",
-        )
+async def _find_or_create_company(db: AsyncSession, name: str) -> Company:
+    stmt = select(Company).where(Company.name == name)
+    company = (await db.execute(stmt)).scalar_one_or_none()
+    if company is None:
+        company = Company(name=name)
+        db.add(company)
+        await db.flush()
+    return company
 
-    # 2. Find or create company if company_name provided
-    company_id = None
-    if req.company_name:
-        comp_stmt = select(Company).where(Company.name == req.company_name)
-        comp_res = await db.execute(comp_stmt)
-        company = comp_res.scalar_one_or_none()
-        if not company:
-            company = Company(name=req.company_name)
-            db.add(company)
-            await db.flush()
-        company_id = company.id
 
-    # 3. Create user
-    user = User(
-        email=req.email.lower(),
-        full_name=req.full_name,
-        hashed_password=hash_password(req.password),
-        role=req.role.lower() if req.role in ["admin", "recruiter"] else "recruiter",
-        company_id=company_id,
-        is_active=True,
-    )
-    db.add(user)
-    await db.commit()
-    await db.refresh(user)
-
-    # 4. Generate JWT tokens
+def _issue_tokens(user: User, response: Response) -> TokenResponse:
+    """Mint an access/refresh pair and persist the access token in an HttpOnly cookie."""
     token_payload = {"sub": str(user.id), "email": user.email, "role": user.role}
     access_token = create_access_token(token_payload)
     refresh_token = create_refresh_token(token_payload)
-
-    # 5. Set HTTP-only cookie for web clients
-    response.set_cookie(
-        key="auth_token",
-        value=access_token,
-        httponly=True,
-        samesite="lax",
-        max_age=3600,
-    )
-
+    set_auth_cookie(response, access_token)
     return TokenResponse(
         access_token=access_token,
         refresh_token=refresh_token,
         token_type="bearer",
         user=UserResponse.model_validate(user),
     )
+
+
+@router.post(
+    "/register",
+    response_model=TokenResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Register a new recruiter account",
+)
+@limiter.limit("5/minute")
+async def register(
+    request: Request,
+    req: RegisterRequest,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Register a new recruiter account, creating company metadata if specified.
+
+    Admin privileges are never granted through public self-registration: even if a
+    caller requests ``role="admin"`` the account is created as a recruiter and must
+    be promoted by an existing administrator.
+    """
+    email = str(req.email).lower().strip()
+
+    existing = (
+        await db.execute(select(User).where(User.email == email))
+    ).scalar_one_or_none()
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="An account with this email address already exists.",
+        )
+
+    company_id = None
+    if req.company_name and req.company_name.strip():
+        company = await _find_or_create_company(db, req.company_name.strip())
+        company_id = company.id
+
+    if (req.role or "").lower() == "admin":
+        logger.warning(
+            "Registration requested admin role for %s; downgraded to recruiter (requires promotion).",
+            email,
+        )
+
+    user = User(
+        email=email,
+        full_name=req.full_name.strip(),
+        hashed_password=hash_password(req.password),
+        role="recruiter",
+        company_id=company_id,
+        is_active=True,
+    )
+    db.add(user)
+    await db.flush()
+    await db.refresh(user)
+
+    logger.info("Registered recruiter account %s", email)
+    return _issue_tokens(user, response)
 
 
 @router.post(
@@ -111,12 +131,19 @@ async def login(
     req: LoginRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    """Authenticates credentials against stored password hashes. Rate-limited to prevent brute-force attacks."""
-    stmt = select(User).where(User.email == req.email.lower())
-    result = await db.execute(stmt)
-    user = result.scalar_one_or_none()
+    """Authenticate credentials. Rate-limited to slow down brute-force attempts."""
+    email = str(req.email).lower().strip()
+    user = (
+        await db.execute(select(User).where(User.email == email))
+    ).scalar_one_or_none()
 
-    if not user or not verify_password(req.password, user.hashed_password):
+    # Always run a hash comparison so response timing does not reveal whether an
+    # account exists.
+    stored_hash = user.hashed_password if user else hash_password("dummy-password-for-timing")
+    password_ok = verify_password(req.password, stored_hash)
+
+    if not user or not password_ok:
+        logger.info("Failed login attempt for %s", email)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
@@ -129,30 +156,13 @@ async def login(
             detail="User account is inactive. Please contact system administrator.",
         )
 
-    token_payload = {"sub": str(user.id), "email": user.email, "role": user.role}
-    access_token = create_access_token(token_payload)
-    refresh_token = create_refresh_token(token_payload)
-
-    response.set_cookie(
-        key="auth_token",
-        value=access_token,
-        httponly=True,
-        samesite="lax",
-        max_age=3600,
-    )
-
-    return TokenResponse(
-        access_token=access_token,
-        refresh_token=refresh_token,
-        token_type="bearer",
-        user=UserResponse.model_validate(user),
-    )
+    return _issue_tokens(user, response)
 
 
 @router.post(
     "/firebase",
     response_model=TokenResponse,
-    summary="Authenticate recruiter/admin using Firebase Google OAuth ID Token",
+    summary="Authenticate recruiter/admin using a Firebase Google OAuth ID token",
 )
 @limiter.limit("10/minute")
 async def login_with_firebase(
@@ -162,54 +172,43 @@ async def login_with_firebase(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    Verifies Firebase Google ID token. If the user already exists, logs them in.
-    If the user does not exist, provisions their recruiter/admin account.
-    Returns standard Conlatus JWT access and refresh tokens.
+    Verify a Firebase Google ID token. Existing users are logged in; new users are
+    provisioned as recruiters (never self-provisioned as admins).
     """
     try:
         firebase_user = verify_firebase_token(req.id_token)
-    except ValueError as e:
+    except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=str(e),
+            detail=str(exc),
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    email = firebase_user["email"]
-    name = firebase_user["name"]
+    email = str(firebase_user["email"]).lower().strip()
+    name = firebase_user.get("name") or email.split("@")[0]
 
-    stmt = select(User).where(User.email == email)
-    result = await db.execute(stmt)
-    user = result.scalar_one_or_none()
+    user = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
 
     if not user:
-        # Provision new recruiter account from Google profile
         company_id = None
-        if req.company_name:
-            comp_stmt = select(Company).where(Company.name == req.company_name)
-            comp_res = await db.execute(comp_stmt)
-            company = comp_res.scalar_one_or_none()
-            if not company:
-                company = Company(name=req.company_name)
-                db.add(company)
-                await db.flush()
+        if req.company_name and req.company_name.strip():
+            company = await _find_or_create_company(db, req.company_name.strip())
             company_id = company.id
 
-        # Create secure random password for OAuth accounts
-        random_pwd = secrets.token_urlsafe(32)
-        user_role = req.role.lower() if req.role in ["admin", "recruiter"] else "recruiter"
-
+        # OAuth accounts get a random password: they can never log in with a
+        # password until one is explicitly set by an admin.
         user = User(
             email=email,
             full_name=name,
-            hashed_password=hash_password(random_pwd),
-            role=user_role,
+            hashed_password=hash_password(secrets.token_urlsafe(32)),
+            role="recruiter",
             company_id=company_id,
             is_active=True,
         )
         db.add(user)
-        await db.commit()
+        await db.flush()
         await db.refresh(user)
+        logger.info("Provisioned OAuth recruiter account %s", email)
 
     if not user.is_active:
         raise HTTPException(
@@ -217,24 +216,7 @@ async def login_with_firebase(
             detail="User account is inactive. Please contact system administrator.",
         )
 
-    token_payload = {"sub": str(user.id), "email": user.email, "role": user.role}
-    access_token = create_access_token(token_payload)
-    refresh_token = create_refresh_token(token_payload)
-
-    response.set_cookie(
-        key="auth_token",
-        value=access_token,
-        httponly=True,
-        samesite="lax",
-        max_age=3600,
-    )
-
-    return TokenResponse(
-        access_token=access_token,
-        refresh_token=refresh_token,
-        token_type="bearer",
-        user=UserResponse.model_validate(user),
-    )
+    return _issue_tokens(user, response)
 
 
 @router.post(
@@ -242,55 +224,33 @@ async def login_with_firebase(
     response_model=TokenResponse,
     summary="Issue a new access token using a valid refresh token",
 )
+@limiter.limit("30/minute")
 async def refresh_token_endpoint(
+    request: Request,
     req: RefreshTokenRequest,
     response: Response,
     db: AsyncSession = Depends(get_db),
 ):
-    """Exchanges a valid refresh token for a fresh access token pair."""
-    payload = decode_token(req.refresh_token)
+    """Exchange a valid refresh token for a rotated access/refresh pair."""
+    payload = decode_token(req.refresh_token, expected_type="refresh")
 
-    if payload.get("type") != "refresh":
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid token type provided for refresh",
-        )
-
-    user_id_str = payload.get("sub")
-    if not user_id_str:
+    subject = payload.get("sub")
+    try:
+        user_id = uuid.UUID(str(subject))
+    except (ValueError, TypeError):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid refresh token payload",
         )
 
-    stmt = select(User).where(User.id == uuid.UUID(user_id_str))
-    result = await db.execute(stmt)
-    user = result.scalar_one_or_none()
-
+    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
     if not user or not user.is_active:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User account inactive or not found",
         )
 
-    token_payload = {"sub": str(user.id), "email": user.email, "role": user.role}
-    new_access_token = create_access_token(token_payload)
-    new_refresh_token = create_refresh_token(token_payload)
-
-    response.set_cookie(
-        key="auth_token",
-        value=new_access_token,
-        httponly=True,
-        samesite="lax",
-        max_age=3600,
-    )
-
-    return TokenResponse(
-        access_token=new_access_token,
-        refresh_token=new_refresh_token,
-        token_type="bearer",
-        user=UserResponse.model_validate(user),
-    )
+    return _issue_tokens(user, response)
 
 
 @router.get(
@@ -299,15 +259,10 @@ async def refresh_token_endpoint(
     summary="Get current authenticated user profile",
 )
 async def get_me(current_user: User = Depends(get_current_user)):
-    """Returns the details of the currently authenticated recruiter/admin user."""
     return UserResponse.model_validate(current_user)
 
 
-@router.post(
-    "/logout",
-    summary="Logout user and invalidate authentication cookie",
-)
+@router.post("/logout", summary="Logout user and clear the authentication cookie")
 async def logout(response: Response):
-    """Clears the authentication cookie."""
-    response.delete_cookie(key="auth_token")
+    clear_auth_cookie(response)
     return {"message": "Logged out successfully"}
