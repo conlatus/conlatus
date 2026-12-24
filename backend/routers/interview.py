@@ -53,20 +53,39 @@ async def _resolve_interview_metadata(code: str, db: AsyncSession) -> Optional[d
     """Helper to find interview config in memory store or database by UUID, access_code, or token."""
     clean_code = code.strip()
 
-    # 1. Check in-memory store (skip for DEMO so DB-backed DEMO row is preferred when present)
-    is_demo_code = clean_code.lower() in ("demo", "demo-interview")
-    if not is_demo_code:
-        config = interview_store.get_interview(clean_code)
-        if config:
-            return {
-                "id": config.id,
-                "role_title": config.role_title,
-                "company_name": config.company_name,
-                "duration_minutes": config.duration_minutes,
-                "config": config,
-            }
+    # 1. Check in-memory store
+    config = interview_store.get_interview(clean_code)
+    if config:
+        return {
+            "id": config.id,
+            "role_title": config.role_title,
+            "company_name": config.company_name,
+            "duration_minutes": config.duration_minutes,
+            "config": config,
+        }
 
-    # 2. Check database (supports UUID, access_code, or token — including DEMO)
+    # 2. Check DEMO code
+    if clean_code.lower() in ("demo", "demo-interview"):
+        demo_id = "demo-session"
+        demo_config = InterviewConfig(
+            id=demo_id,
+            role_title="Junior Web Developer — Fundamentals",
+            company_name="Conlatus AI",
+            duration_minutes=15,
+            job_description="Introductory technical assessment on basic web and programming fundamentals (HTML, CSS, variables, languages).",
+            questions=[{"id": q["id"], "text": q["text"], "maps_to": list(rubric_config.RUBRIC_CRITERIA.keys())} for q in rubric_config.QUESTIONS],
+            rubric_criteria=rubric_config.RUBRIC_CRITERIA,
+        )
+        interview_store.create_interview(demo_config)
+        return {
+            "id": demo_id,
+            "role_title": demo_config.role_title,
+            "company_name": demo_config.company_name,
+            "duration_minutes": demo_config.duration_minutes,
+            "config": demo_config,
+        }
+
+    # 3. Check database (supports UUID, access_code, or token)
     try:
         dal = get_dal(db)
         interview_record = await dal.get_interview_by_code(clean_code)
@@ -103,27 +122,6 @@ async def _resolve_interview_metadata(code: str, db: AsyncSession) -> Optional[d
             }
     except Exception as e:
         logger.warning(f"Error querying interview from DB for code '{clean_code}': {e}")
-
-    # 3. Fallback in-memory DEMO config if DB has no DEMO row
-    if is_demo_code:
-        demo_id = "demo-session"
-        demo_config = InterviewConfig(
-            id=demo_id,
-            role_title="Junior Web Developer — Fundamentals",
-            company_name="Conlatus AI",
-            duration_minutes=15,
-            job_description="Introductory technical assessment on basic web and programming fundamentals (HTML, CSS, variables, languages).",
-            questions=[{"id": q["id"], "text": q["text"], "maps_to": list(rubric_config.RUBRIC_CRITERIA.keys())} for q in rubric_config.QUESTIONS],
-            rubric_criteria=rubric_config.RUBRIC_CRITERIA,
-        )
-        interview_store.create_interview(demo_config)
-        return {
-            "id": demo_id,
-            "role_title": demo_config.role_title,
-            "company_name": demo_config.company_name,
-            "duration_minutes": demo_config.duration_minutes,
-            "config": demo_config,
-        }
 
     return None
 
@@ -168,10 +166,8 @@ async def join_interview(
     db_record: Optional[Interview] = meta.get("db_record")
     now_utc = datetime.now(timezone.utc)
 
-    is_demo_code = req_data.interview_code.strip().lower() in ("demo", "demo-interview")
-
-    # Validate single-use, expiration, and candidate email if DB record is present (skip locks for DEMO)
-    if db_record and not is_demo_code:
+    # Validate single-use, expiration, and candidate email if DB record is present
+    if db_record:
         # Check single-use
         if db_record.access_code_used or db_record.status in ("completed", "length_limited"):
             raise HTTPException(
