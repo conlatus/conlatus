@@ -53,39 +53,20 @@ async def _resolve_interview_metadata(code: str, db: AsyncSession) -> Optional[d
     """Helper to find interview config in memory store or database by UUID, access_code, or token."""
     clean_code = code.strip()
 
-    # 1. Check in-memory store
-    config = interview_store.get_interview(clean_code)
-    if config:
-        return {
-            "id": config.id,
-            "role_title": config.role_title,
-            "company_name": config.company_name,
-            "duration_minutes": config.duration_minutes,
-            "config": config,
-        }
+    # 1. Check in-memory store (skip for DEMO so DB-backed DEMO row is preferred when present)
+    is_demo_code = clean_code.lower() in ("demo", "demo-interview")
+    if not is_demo_code:
+        config = interview_store.get_interview(clean_code)
+        if config:
+            return {
+                "id": config.id,
+                "role_title": config.role_title,
+                "company_name": config.company_name,
+                "duration_minutes": config.duration_minutes,
+                "config": config,
+            }
 
-    # 2. Check DEMO code
-    if clean_code.lower() in ("demo", "demo-interview"):
-        demo_id = "demo-session"
-        demo_config = InterviewConfig(
-            id=demo_id,
-            role_title="Junior Web Developer — Fundamentals",
-            company_name="Conlatus AI",
-            duration_minutes=15,
-            job_description="Introductory technical assessment on basic web and programming fundamentals (HTML, CSS, variables, languages).",
-            questions=[{"id": q["id"], "text": q["text"], "maps_to": list(rubric_config.RUBRIC_CRITERIA.keys())} for q in rubric_config.QUESTIONS],
-            rubric_criteria=rubric_config.RUBRIC_CRITERIA,
-        )
-        interview_store.create_interview(demo_config)
-        return {
-            "id": demo_id,
-            "role_title": demo_config.role_title,
-            "company_name": demo_config.company_name,
-            "duration_minutes": demo_config.duration_minutes,
-            "config": demo_config,
-        }
-
-    # 3. Check database (supports UUID, access_code, or token)
+    # 2. Check database (supports UUID, access_code, or token — including DEMO)
     try:
         dal = get_dal(db)
         interview_record = await dal.get_interview_by_code(clean_code)
@@ -122,6 +103,27 @@ async def _resolve_interview_metadata(code: str, db: AsyncSession) -> Optional[d
             }
     except Exception as e:
         logger.warning(f"Error querying interview from DB for code '{clean_code}': {e}")
+
+    # 3. Fallback in-memory DEMO config if DB has no DEMO row
+    if is_demo_code:
+        demo_id = "demo-session"
+        demo_config = InterviewConfig(
+            id=demo_id,
+            role_title="Junior Web Developer — Fundamentals",
+            company_name="Conlatus AI",
+            duration_minutes=15,
+            job_description="Introductory technical assessment on basic web and programming fundamentals (HTML, CSS, variables, languages).",
+            questions=[{"id": q["id"], "text": q["text"], "maps_to": list(rubric_config.RUBRIC_CRITERIA.keys())} for q in rubric_config.QUESTIONS],
+            rubric_criteria=rubric_config.RUBRIC_CRITERIA,
+        )
+        interview_store.create_interview(demo_config)
+        return {
+            "id": demo_id,
+            "role_title": demo_config.role_title,
+            "company_name": demo_config.company_name,
+            "duration_minutes": demo_config.duration_minutes,
+            "config": demo_config,
+        }
 
     return None
 
@@ -166,8 +168,10 @@ async def join_interview(
     db_record: Optional[Interview] = meta.get("db_record")
     now_utc = datetime.now(timezone.utc)
 
-    # Validate single-use, expiration, and candidate email if DB record is present
-    if db_record:
+    is_demo_code = req_data.interview_code.strip().lower() in ("demo", "demo-interview")
+
+    # Validate single-use, expiration, and candidate email if DB record is present (skip locks for DEMO)
+    if db_record and not is_demo_code:
         # Check single-use
         if db_record.access_code_used or db_record.status in ("completed", "length_limited"):
             raise HTTPException(
@@ -272,6 +276,8 @@ def start_interview(
             logger.info(f"Custom interview {target_interview_id} not in memory, using default rubric config.")
 
     session = session_store.create_session(candidate_id=candidate_id, config=config)
+    if target_interview_id:
+        session.interview_id = target_interview_id
 
     if config and config.questions:
         first_question = config.questions[0]["text"]
@@ -382,8 +388,9 @@ async def _finalize_interview_session(session_id: str, bg_tasks: BackgroundTasks
             from services.report_generator import report_generator
             async with AsyncSessionLocal() as db_session:
                 dal = get_dal(db_session)
-                if session.transcripts:
-                    await dal.save_transcripts(target_uuid, session.transcripts)
+                transcripts = getattr(session, "transcripts", None) or getattr(session, "conversation_history", None)
+                if transcripts:
+                    await dal.save_transcripts(target_uuid, transcripts)
                 await dal.mark_interview_completed(target_uuid)
             bg_tasks.add_task(report_generator.generate_report_background, target_uuid)
             logger.info(f"[INTERVIEW] Finalized interview {target_uuid} and scheduled report synthesis.")
@@ -540,8 +547,14 @@ async def record_interview_telemetry(
     Ingests batch visual proctoring events (face absence, multi-face, off-screen gaze).
     Records into active database (SQLite) linked to the interview session.
     """
+    session = session_store.get_session(session_id)
+    raw_interview_id = (
+        token_payload.get("sub")
+        or (getattr(session, "interview_id", None) if session else None)
+        or session_id
+    )
     try:
-        interview_uuid = uuid.UUID(session_id)
+        interview_uuid = uuid.UUID(str(raw_interview_id))
     except ValueError:
         interview_uuid = None
 
@@ -558,10 +571,14 @@ async def record_interview_telemetry(
             for item in req_data.events
         ]
         dal = get_dal(db)
-        recorded_count = await dal.record_telemetry_batch(
-            interview_id=interview_uuid,
-            events=raw_events,
-        )
+        try:
+            recorded_count = await dal.record_telemetry_batch(
+                interview_id=interview_uuid,
+                events=raw_events,
+            )
+        except Exception as exc:
+            await db.rollback()
+            logger.warning(f"Skipping telemetry persistence for {interview_uuid}: {exc}")
 
     return TelemetryBatchResponse(
         status="ok",

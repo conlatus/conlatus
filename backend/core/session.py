@@ -13,6 +13,7 @@ except ImportError:
 
 class SessionState(BaseModel):
     session_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    interview_id: Optional[str] = None
     candidate_id: str = "candidate-1"
     role_title: str = rubric_config.ROLE_TITLE
     status: str = "in_progress"  # 'in_progress', 'completed', 'length_limited'
@@ -60,6 +61,12 @@ class SessionStore:
 
     def get_session(self, session_id: str) -> Optional[SessionState]:
         return self._sessions.get(session_id)
+
+    def get_session_by_interview_id(self, interview_id: str) -> Optional[SessionState]:
+        for session in reversed(list(self._sessions.values())):
+            if session.interview_id == interview_id:
+                return session
+        return None
 
     def clear(self):
         self._sessions.clear()

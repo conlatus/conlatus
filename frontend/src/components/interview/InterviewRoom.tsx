@@ -48,10 +48,14 @@ export default function InterviewRoom({
   const [isMicOn, setIsMicOn] = useState(false);
   const [isVideoOn, setIsVideoOn] = useState(false);
   const [stream, setStream] = useState<MediaStream | null>(null);
+  const [mediaError, setMediaError] = useState<string | null>(null);
+  const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const startRequestedRef = useRef(false);
 
   // AI Visual Proctoring & Safety Engine
   const {
@@ -209,7 +213,8 @@ export default function InterviewRoom({
       }
     };
 
-    if (interviewId && !sessionId) {
+    if (interviewId && !sessionId && !startRequestedRef.current) {
+      startRequestedRef.current = true;
       startInterview();
     }
   }, [interviewId, sessionId, candidateEmail, getAuthHeaders]);
@@ -228,9 +233,20 @@ export default function InterviewRoom({
           setStream(initialStream);
           setIsVideoOn(true);
           setIsMicOn(true);
+          setMediaError(null);
+          const activeId = initialStream.getVideoTracks()[0]?.getSettings().deviceId || "";
+          if (activeId) setSelectedDeviceId(activeId);
+          navigator.mediaDevices.enumerateDevices().then((devs) => {
+            if (active) setVideoDevices(devs.filter((d) => d.kind === "videoinput"));
+          }).catch(() => {});
+        } else {
+          initialStream.getTracks().forEach((track) => track.stop());
         }
-      } catch (err) {
+      } catch (err: any) {
         console.warn("[Media] Camera permission prompt deferred or rejected:", err);
+        if (active) {
+          setMediaError(err?.message || err?.name || "Camera permission denied or device unavailable.");
+        }
       }
     }
     enableInitialDevices();
@@ -238,6 +254,22 @@ export default function InterviewRoom({
       active = false;
     };
   }, []);
+
+  const switchCamera = async (deviceId: string) => {
+    try {
+      const newStream = await navigator.mediaDevices.getUserMedia({
+        video: deviceId ? { deviceId: { exact: deviceId } } : true,
+        audio: isMicOn,
+      });
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      setStream(newStream);
+      setSelectedDeviceId(deviceId);
+      setIsVideoOn(true);
+      setMediaError(null);
+    } catch (err: any) {
+      setMediaError(err?.message || "Failed to switch camera.");
+    }
+  };
 
   const toggleMedia = async (type: "audio" | "video") => {
     try {
@@ -257,7 +289,7 @@ export default function InterviewRoom({
 
       // Request new stream with desired tracks
       const newStream = await navigator.mediaDevices.getUserMedia({
-        video: newVideoState,
+        video: newVideoState ? (selectedDeviceId ? { deviceId: { exact: selectedDeviceId } } : true) : false,
         audio: newMicState,
       });
 
@@ -267,11 +299,12 @@ export default function InterviewRoom({
       }
 
       setStream(newStream);
+      setMediaError(null);
       if (type === "audio") setIsMicOn(!isMicOn);
       if (type === "video") setIsVideoOn(!isVideoOn);
-    } catch (err) {
+    } catch (err: any) {
       console.error("Error accessing media devices.", err);
-      alert("Unable to access microphone/camera. Please check your browser permissions.");
+      setMediaError(err?.message || err?.name || "Unable to access microphone/camera.");
     }
   };
 
@@ -419,9 +452,23 @@ export default function InterviewRoom({
   };
 
   useEffect(() => {
-    if (videoRef.current && stream && isVideoOn) {
-      videoRef.current.srcObject = stream;
-      videoRef.current.play().catch((err) => console.error("Error playing video:", err));
+    const video = videoRef.current;
+    if (!video || !stream || !isVideoOn) return;
+    if (video.srcObject !== stream) {
+      video.srcObject = stream;
+    }
+    const startPlayback = () => {
+      video.play().catch((err) => {
+        if (err?.name !== "AbortError") {
+          console.error("Error playing video:", err);
+        }
+      });
+    };
+    if (video.readyState >= 1) {
+      startPlayback();
+    } else {
+      video.addEventListener("loadedmetadata", startPlayback, { once: true });
+      return () => video.removeEventListener("loadedmetadata", startPlayback);
     }
   }, [stream, isVideoOn]);
 
@@ -625,6 +672,23 @@ export default function InterviewRoom({
               )}
             </AnimatePresence>
 
+            {/* Camera Device Selector (shown when multiple cameras exist) */}
+            {isVideoOn && videoDevices.length > 1 && (
+              <div className="absolute top-6 left-6 z-40">
+                <select
+                  value={selectedDeviceId}
+                  onChange={(e) => switchCamera(e.target.value)}
+                  className="px-3 py-1.5 rounded-full bg-black/70 backdrop-blur-md border border-white/15 text-[11px] text-white/80 focus:outline-none cursor-pointer"
+                >
+                  {videoDevices.map((dev, idx) => (
+                    <option key={dev.deviceId} value={dev.deviceId} className="bg-zinc-900 text-white">
+                      {dev.label || `Camera ${idx + 1}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             {/* AI Visual Proctoring Floating Badge on Video Feed */}
             {isVideoOn && (
               <div className="absolute top-6 right-6 z-40 flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/70 backdrop-blur-md border border-white/15 text-xs shadow-xl transition-all duration-300">
@@ -664,7 +728,9 @@ export default function InterviewRoom({
                 <div className="text-center">
                   <span className="text-sm font-semibold text-white/80">Camera Inactive</span>
                   <p className="text-xs text-white/40 max-w-xs mt-1">
-                    AI visual safety & eye-tracking requires camera access during the live interview.
+                    {mediaError
+                      ? mediaError
+                      : "AI visual safety & eye-tracking requires camera access during the live interview."}
                   </p>
                 </div>
                 <button

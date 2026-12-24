@@ -358,7 +358,7 @@ export function useVisualProctoring({
           "";
       }
 
-      await fetch(`${apiBaseUrl}/api/v1/interview/${sessionId}/telemetry`, {
+      await fetch(`${apiBaseUrl}/interview/${sessionId}/telemetry`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

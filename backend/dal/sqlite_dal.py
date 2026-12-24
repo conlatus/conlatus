@@ -11,6 +11,7 @@ from models.interview import Interview
 from models.role import Role
 from models.report import Report
 from models.telemetry import InterviewTelemetry
+from models.transcript import Transcript
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,54 @@ class SQLiteDAL(BaseDAL):
         if interview_record.status == "created":
             interview_record.status = "in_progress"
         await self.db.commit()
+
+    async def save_transcripts(
+        self,
+        interview_id: uuid.UUID,
+        turns: List[Any],
+    ) -> int:
+        if not turns:
+            return 0
+        existing_res = await self.db.execute(
+            select(Transcript.id).where(Transcript.interview_id == interview_id)
+        )
+        if existing_res.first():
+            return 0
+
+        records: List[Transcript] = []
+        for turn in turns:
+            role = getattr(turn, "role", None) or (turn.get("role") if isinstance(turn, dict) else "candidate")
+            content = getattr(turn, "content", None) or (turn.get("content") if isinstance(turn, dict) else "")
+            audio_url = getattr(turn, "audio_url", None) or (turn.get("audio_url") if isinstance(turn, dict) else None)
+            raw_ts = getattr(turn, "timestamp", None) or (turn.get("timestamp") if isinstance(turn, dict) else None)
+            ts = datetime.now(timezone.utc)
+            if raw_ts:
+                try:
+                    ts = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                except Exception:
+                    pass
+            records.append(
+                Transcript(
+                    interview_id=interview_id,
+                    speaker=str(role),
+                    message=str(content),
+                    timestamp=ts,
+                    audio_url=audio_url,
+                )
+            )
+        if records:
+            self.db.add_all(records)
+            await self.db.commit()
+        return len(records)
+
+    async def mark_interview_completed(self, interview_id: uuid.UUID) -> None:
+        res = await self.db.execute(select(Interview).where(Interview.id == interview_id))
+        interview_record = res.scalar_one_or_none()
+        if interview_record:
+            interview_record.status = "completed"
+            if not interview_record.completed_at:
+                interview_record.completed_at = datetime.now(timezone.utc)
+            await self.db.commit()
 
     async def record_telemetry_batch(
         self,

@@ -33,4 +33,5 @@
 - [Multi-Port Development CORS & Preflight Resolution](../docs/cors-multi-port-origin-resolution.md) - Configured dynamic localhost origin regex and allowed origins for port 3001/3002 preflight authentication.
 - [Database Seeding Engine & Presentation Showcase Suite](../docs/demo-data-seeding-and-showcase.md) - Automated database bootstrapping with realistic mock candidates, transcripts, Pass 1/2 scores, and recruiter verdicts for instant evaluation defense.
 - [Developer Audio & Video Diagnostic Dashboard](../docs/developer-debug-dashboard.md) - Zero-dependency browser diagnostic console for testing WebRTC media, Whisper transcription, live rubric breakdown, and dialogue state machines.
+- [SEB Camera Capture, ConfigKey Sync & Telemetry Endpoint Fix](../docs/seb-camera-and-telemetry-fix.md) - Synchronized `SEB_CONFIG_KEY` after enabling camera/mic capture in `conlatus.seb`, fixed the `/interview/{session_id}/telemetry` route mismatch, and added StrictMode media/session guards.
 

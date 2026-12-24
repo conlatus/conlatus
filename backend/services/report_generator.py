@@ -34,28 +34,47 @@ class ReportGenerator:
             logger.info(f"Report already exists for interview {interview_id}.")
             return existing_report
 
-        # Get active session from memory
-        active_session = session_store.get_session(str(interview_id))
-        
+        # Get active session from memory (indexed by session_id, so check interview_id first)
+        active_session = (
+            session_store.get_session_by_interview_id(str(interview_id))
+            or session_store.get_session(str(interview_id))
+        )
+
         verdict = None
         transcript_text = "No transcript available."
-        
+
         if active_session:
             if active_session.verdict:
                 verdict = active_session.verdict.dict()
-            
-            # Format transcript
-            history_lines = []
-            for t in active_session.conversation_history:
-                history_lines.append(f"{str(t.role).capitalize()}: {t.content}")
-            transcript_text = "\n\n".join(history_lines)
+
+            history_lines = [
+                f"{str(t.role).capitalize()}: {t.content}"
+                for t in active_session.conversation_history
+            ]
+            if history_lines:
+                transcript_text = "\n\n".join(history_lines)
         else:
-            logger.warning(f"Active session {interview_id} not found in memory. Returning early.")
-            return None
+            # Fallback to persisted DB transcripts if session is no longer in memory
+            from models.transcript import Transcript
+            t_res = await db_session.execute(
+                select(Transcript)
+                .where(Transcript.interview_id == interview_id)
+                .order_by(Transcript.timestamp.asc())
+            )
+            db_transcripts = list(t_res.scalars().all())
+            if not db_transcripts:
+                logger.warning(f"No session or transcripts found for interview {interview_id}. Returning early.")
+                return None
+            transcript_text = "\n\n".join(
+                f"{str(t.speaker).capitalize()}: {t.message}" for t in db_transcripts
+            )
 
         if not verdict:
-            logger.error(f"No verdict calculated for session {interview_id}.")
-            return None
+            verdict = {
+                "overall_score": 0.0,
+                "criteria_breakdown": {},
+                "note": "Interview concluded before automated rubric scoring completed.",
+            }
 
         # Fetch visual proctoring telemetry from SQLite
         telemetry_events = await dal.get_telemetry_events(interview_id)

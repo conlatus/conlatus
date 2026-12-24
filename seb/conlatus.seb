@@ -133,9 +133,9 @@
     <key>blockPopUpWindows</key>
     <false />
     <key>allowVideoCapture</key>
-    <false />
+    <true />
     <key>allowAudioCapture</key>
-    <false />
+    <true />
     <key>allowBrowsingBackForward</key>
     <false />
     <key>newBrowserWindowNavigation</key>
